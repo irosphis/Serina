@@ -17,7 +17,14 @@ bash serina.sh api-build
 
 `bash serina.sh test-native` 另含 GPU 算子和 Qwen4Exp 测试。可选的 DFlash2 端到端测试会在缺少它指定的模型路径时跳过。实机性能测量单独执行。原生 CLI 和 Worker 位于 `.local/native/build`，服务端位于 `.local/native/http`。服务端测试通过才写入 `.verified`。首次原生构建前，已有安装可回退到旧版二进制。旧的 `.local/src/Aila` 仅留在本机备份，不参与编译。权重、密钥、上传内容、构建产物均不入库。
 
-原生后端使用 BNB NF4，当前 3.25 位 GGUF 仍通过 llama.cpp 加载。有关两种布局的差异和 256K 内存预算，参见 [Qwen4Exp 实现说明](docs/Qwen4Exp_A770.md#serina-local-fork)。
+原生生成后端使用 BNB NF4。Serina 现可在 CPU 上直接读取两份 3.25 位模型文件，抽查 13 种编码，查询 n-gram 表，并用固定输入计算指定层的 8 个路由专家和共享专家。先运行上面的 `build`，再执行以下命令。默认检查第 0 层，可选第 0 至 39 层。
+
+```bash
+bash serina.sh gsq-check
+bash serina.sh gsq-check --layer 39
+```
+
+这项检查不会生成文本、占用 GPU 或切换服务。它只抽样读取权重。要检查两份完整文件的 SHA-256，请运行 `bash serina.sh gsq-verify`。原生 GSQ 的数值对照与 256K 内存预算见 [Qwen4Exp 实现说明](docs/Qwen4Exp_A770.md#serina-local-fork)。
 
 ## 3.25 位 GGUF 与 256K
 

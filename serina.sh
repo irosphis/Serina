@@ -105,7 +105,7 @@ case "${1:-help}" in
                 -DAILA_AUREX_DIR=/serina/src/Aurex \
                 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
                 -DAILA_SYCL_AOT_DG2=ON -DAILA_SYCL_DEVICE_CODE_SPLIT=per_source
-            cmake --build native/build --target Aila --parallel "${SERINA_JOBS:-3}"'
+            cmake --build native/build --target Aila SerinaGsqCheck --parallel "${SERINA_JOBS:-3}"'
         ;;
     api-build)
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
@@ -122,6 +122,12 @@ case "${1:-help}" in
     gsq-env) exec bash tools/gsq-env.sh ;;
     gsq-fetch) exec python3 -I tools/gsq-fetch.py ;;
     gsq-verify) exec python3 -I tools/gsq-fetch.py --verify ;;
+    gsq-check)
+        [[ -x .local/native/build/SerinaGsqCheck ]] || fail '请先运行 bash serina.sh build'
+        shift
+        mapfile -t shards < <(cut -d' ' -f3 tools/gsq.lock)
+        arc /serina/native/build/SerinaGsqCheck "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
+        ;;
     gsq-status) exec python3 -I tools/gsq-switch.py status ;;
     gsq-enable) exec python3 -I tools/gsq-switch.py gsq325 ;;
     nf4-enable) exec python3 -I tools/gsq-switch.py nf4 ;;
@@ -209,6 +215,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-status|gsq-enable|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-status|gsq-enable|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac

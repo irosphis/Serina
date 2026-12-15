@@ -8,7 +8,7 @@
 
 ## Serina local fork
 
-Serina builds this repository directly with the oneAPI toolchain on NixOS. Native Qwen4Exp inference still loads the pinned BNB NF4 safetensors. The GSQ-RCO checkpoint stays on a separate [GGUF backend](gsq325.md). There is no matched performance comparison between these paths.
+Serina builds this repository directly with the oneAPI toolchain on NixOS. Native Qwen4Exp text generation still loads the pinned BNB NF4 safetensors. The [deployed GSQ-RCO service](gsq325.md) uses llama.cpp. The native GSQ CPU implementation below covers loading, n-gram lookup and individual MoE sublayers. It has no attention, recurrent state, MTP or GPU decode path. There is no matched generation performance comparison yet.
 
 With the 40-layer 35B geometry, the 10 full-attention layers have 2 KV heads with 256 elements each. INT8 K and V use one FP32 scale per head. The full host KV payload is 1,300 MiB at 128K and 2,600 MiB at 256K. With 16,384 resident tokens and compressed indexer keys, growth on device in the session planner is 80 MiB for compressed keys and 1.25 MiB for block maps. This excludes weights, temporary buffers, the driver and additional sessions. [SessionMemoryTests](../tests/inference/SessionMemoryTests.cpp) checks the plan without allocating a model. The NF4 launcher retains 128K by default. The 256K option is covered by request-budget and memory tests only.
 
@@ -24,6 +24,28 @@ The [pinned GSQ-RCO files](../tools/gsq.lock) contain 911 tensors in the first s
 | IQ1_M | 2 |
 
 The advertised 3.25 bits per weight is an average. The native NF4 loader and its 16-entry lookup table cannot decode these six expert encodings. The other seven encodings are F32, BF16, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS.
+
+### Native GSQ CPU reference
+
+[`AilaGsq`](../src/models/gsq) maps the two GGUF v3 files read-only. Each tensor view retains its own encoding and row stride. The model validates shard order and totals, architecture, routed and shared projections, and the Q8_0 table. A routed matrix uses row `expert * rows_per_expert + row`. `LookupNgram` uses the same [EOS-aware hash](../src/models/Qwen4ExpNgram.hpp) as the NF4 path, with the GGUF multipliers, vocabulary sizes and offsets. It decodes 16 rows of 128 floats. All views remain valid only while their shard is alive.
+
+`bash serina.sh gsq-check --layer 0` samples the first, middle and last rows of each tensor, checks finiteness, performs a table lookup, and evaluates the chosen FFN on a deterministic 2048-element input. Each projection decodes one row at a time. `ForwardMoe` applies normalized top-8 routing, SiLU-gated projections and the sigmoid-gated shared expert. Input and output are at the FFN boundary. The CLI has no GGML or GPU runtime dependency. Its IQ codebooks and decoding formulas derive from [GGML b13304](https://github.com/ggml-org/llama.cpp/tree/b13304/ggml/src) under the [MIT license](../third_party/ggml/LICENSE).
+
+`AilaGsqTests` runs in CPU CTest without a checkpoint. For an independent check, `AilaGsqReferenceTests` uses the matching GGML library to parse a second directory, decode the same rows and calculate an FP64 MoE reference. With the pinned files, all 5,583,476 sampled values across 2,208 rows and all nine n-gram lookups matched exactly. The same synthetic input was applied to each of the 40 decoder FFNs independently. All expert ids matched and the maximum absolute output error was 1.75 × 10⁻⁷. These checks cover neither end-to-end logits nor generation throughput.
+
+To repeat the optional comparison after `bash serina.sh build`, place `ggml.h` and `gguf.h` from [b13304](https://github.com/ggml-org/llama.cpp/tree/b13304/ggml/include) in `.local/ggml-ref/`. The library comes from `bash serina.sh gsq-env`. From the repository root run
+
+```bash
+SERINA_ROOT="$PWD" .local/native-env/bin/serina-arc -ec '
+    cd /serina
+    cmake -S /serina-src -B native/build \
+        -DSERINA_GGML_INCLUDE_DIR=/serina/ggml-ref \
+        -DSERINA_GGML_BASE_LIBRARY=/serina/llama-b13304/libggml-base.so
+    cmake --build native/build --target AilaGsqReferenceTests --parallel 3
+    native/build/AilaGsqReferenceTests /serina-src/models/gsq325/*.gguf
+    cmake -S /serina-src -B native/build -USERINA_GGML_INCLUDE_DIR -USERINA_GGML_BASE_LIBRARY
+'
+```
 
 ## 1. Hardware & Model Overview
 

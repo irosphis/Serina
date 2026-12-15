@@ -1081,6 +1081,35 @@ target_include_directories(AilaQwen4ExpInferRefAdapter PRIVATE
 target_link_libraries(AilaQwen4ExpInferRefAdapter PRIVATE
     Aurex::aurex simdjson AilaSyclOptions)
 
+# The GSQ reference path maps GGUF directly and requires no GPU context.
+add_library(AilaGsq STATIC
+    src/utils/MemoryMappedFile.cpp
+    src/models/gsq/Gguf.cpp
+    src/models/gsq/Quantization.cpp
+    src/models/gsq/Qwen4Exp.cpp)
+target_compile_definitions(AilaGsq PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+target_include_directories(AilaGsq PUBLIC src PRIVATE third_party)
+# Reference math and isfinite checks must survive the project's global fast math flags.
+if(WIN32)
+    target_compile_options(AilaGsq PUBLIC /fp:precise)
+else()
+    target_compile_options(AilaGsq PUBLIC -fno-fast-math -ffp-contract=off)
+endif()
+add_executable(SerinaGsqCheck tools/SerinaGsqCheck.cpp)
+target_link_libraries(SerinaGsqCheck PRIVATE AilaGsq)
+
+add_executable(AilaGsqTests tests/models/GsqTests.cpp)
+target_link_libraries(AilaGsqTests PRIVATE AilaGsq)
+add_test(NAME AilaGsqTests COMMAND AilaGsqTests)
+set_tests_properties(AilaGsqTests PROPERTIES LABELS "cpu;models;qwen4_exp" TIMEOUT 60)
+
+# Opt-in, real-checkpoint comparison. No GGML build dependency for Serina or CTest.
+if(SERINA_GGML_INCLUDE_DIR AND SERINA_GGML_BASE_LIBRARY)
+    add_executable(AilaGsqReferenceTests EXCLUDE_FROM_ALL tests/models/GsqReferenceTests.cpp)
+    target_include_directories(AilaGsqReferenceTests PRIVATE "${SERINA_GGML_INCLUDE_DIR}")
+    target_link_libraries(AilaGsqReferenceTests PRIVATE AilaGsq "${SERINA_GGML_BASE_LIBRARY}")
+endif()
+
 add_executable(AilaQwen4ExpModelSpecTests
     tests/models/Qwen4ExpModelSpecTests.cpp
 )
