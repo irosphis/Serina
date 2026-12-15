@@ -8,6 +8,7 @@ namespace aurex {
 class Context;
 namespace gsq {
 struct List;
+struct ExpertBatch;
 }
 } // namespace aurex
 
@@ -37,7 +38,7 @@ public:
     ~ArcMoeLayer();
     Qwen4Exp::Result Forward(const Qwen4Exp::Vector& input);
     void LoadResident();
-    void AppendResident(const aurex::gsq::List& list);
+    void AppendResident(const aurex::gsq::List& list, aurex::gsq::ExpertBatch* batch);
     Stats GetStats() const;
 
 private:

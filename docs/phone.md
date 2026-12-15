@@ -32,6 +32,10 @@ GSQ 3.25 启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用�
 
 参见 [DSH Go 的模型与渠道指南](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/02-models.md)。地址填到 `/v1` 即可。手机中的 `127.0.0.1` 指向手机自己。服务提供 `GET /v1/models` 和 `POST /v1/chat/completions`，支持普通 JSON、多轮消息和 SSE。请选择 OpenAI 兼容协议，不使用 Responses 接口。
 
+### 长对话超时
+
+在 `gsq-fast` 下，首次处理长文或一大批搜索结果可能需要几分钟。建议保持流式响应。若读入期间断线，直接重试同一条消息能让服务复用已处理的输入块。先插入另一段对话或改动开头的指令可能导致重算。出现 429 时，等上一条请求结束后再试。首字时间和缓存命中示例见[长文测试](Qwen4Exp_A770.md#grouped-prompt-measurements-on-the-80k-build)。
+
 ## GSQ 原生工具和搜索
 
 使用 `gsq-fast` 或 `gsq-arc` 时，原有的模型配置可以继续用。直接发送 `联网搜索：Intel Arc A770 16GB 官方规格` 或 `/search Intel Arc A770 16GB` 即可让 Serina 搜索并在回答后附上来源链接，无需添加插件。请勿在搜索词中放入密钥或私人信息。搜索词会交给 Yahoo，失败时尝试 Yandex。

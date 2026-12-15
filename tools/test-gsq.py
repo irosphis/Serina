@@ -230,6 +230,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(b"alice", frames[-1])
                 self.assertNotIn(b"bob", frames[-1])
 
+    async def test_disconnected_prefill(self):
+        for resident in (True, False):
+            child = Mock()
+            child.stdin.drain = AsyncMock()
+            child.stdout = asyncio.StreamReader()
+            worker = api.gsq_native.Worker(child, api.CONTEXT, resident)
+            action = b"cancel\n" if resident else b"reset\n"
+            child.stdout.feed_data(b"prompt 8192 0\nprefill\n" + action)
+            child.stdout.feed_eof()
+            with patch.object(worker, "respond", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker.chat(None, api.normalize(MESSAGE))
+            child.stdin.write.assert_called_with(action)
+            self.assertFalse(worker.busy)
+            self.assertTrue(child.stdout.at_eof())
+
     async def test_native_invalid_prefix(self):
         child = Mock()
         child.stdin.drain = AsyncMock()

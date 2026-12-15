@@ -250,7 +250,15 @@ ArcMoeLayer::ArcMoeLayer(ArcMoeWorkspace& ws, const Model& model, size_t layer, 
 ArcMoeLayer::~ArcMoeLayer() = default;
 Model::Result ArcMoeLayer::Forward(const Model::Vector& input) { return impl->Forward(input); }
 void ArcMoeLayer::LoadResident() { impl->LoadResident(); }
-void ArcMoeLayer::AppendResident(const aurex::gsq::List& l) {
+void ArcMoeLayer::AppendResident(const aurex::gsq::List& l, aurex::gsq::ExpertBatch* batch) {
+    if (l.rows > 4) {
+        auto& m = *impl;
+        const auto* router = reinterpret_cast<const float*>(m.Base() + m.sharedOffset + m.shared.Bytes());
+        l.experts(m.Base(), router, m.ws.tables, batch, gpu_type(m.layer.routed.gate->Type()),
+                  gpu_type(m.layer.routed.down->Type()), int(m.routed.Bytes()), int(m.routed.gate + m.routed.up),
+                  int(m.shared.gate + m.shared.up));
+        return;
+    }
     // Reuse the shared routing and activation buffers after each merge.
     for (int i = 0; i < l.rows; ++i)
         impl->AppendResident({l.ctx, l.cmd, l.s + i, l.in + i});

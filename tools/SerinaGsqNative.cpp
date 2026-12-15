@@ -93,6 +93,37 @@ void compare(const Checkpoints& expected, const Checkpoints& actual) {
     if (!passed) throw std::runtime_error("Resident decoder checkpoint mismatch");
 }
 
+// Compare every vocabulary entry across the wide block, small tail and
+// unaligned continuation. Exercise the partial pool after each sampled row.
+void check_prompt_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+    const auto pattern = chat(tokenizer, "记录编号 KJ-7826，保留前后文并回答编号。", false);
+    std::vector<int> ids;
+    for (size_t i = 0; i < 598; ++i) ids.push_back(pattern[i % pattern.size()]);
+    auto run = [&](bool grouped) {
+        decoder.Reset();
+        Checkpoints points;
+        size_t pos = 0;
+        for (const size_t target : {256, 588, 597}) {
+            while (pos < target) {
+                if (grouped)
+                    pos += decoder.Prefill(ids.data() + pos, target - pos);
+                else
+                    decoder.Step(ids[pos++], nullptr);
+            }
+            decoder.Step(ids[pos++], &points.emplace_back());
+        }
+        return points;
+    };
+    const auto serial = run(false);
+    const auto grouped = run(true);
+    for (size_t i = 0; i < serial.size(); ++i) {
+        if (serial[i] != grouped[i])
+            throw std::runtime_error("GSQ grouped prefill changed logits at checkpoint " + std::to_string(i));
+    }
+    std::cerr << "Grouped prompt exact at " << serial.size() << " checkpoints\n";
+}
+
+
 void check_prefix_reuse(ArcDecoder& decoder, const Tokenizer& tokenizer) {
     auto first = chat(tokenizer, "请记住编号 KJ-7826。", true);
     const auto suffix = tokenizer.encode("</think>已记住。<|im_end|>\n<|im_start|>user\n编号是什么？<|im_end|>\n");
@@ -189,7 +220,7 @@ void frame(const std::string& piece) {
 
 std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std::vector<int>& ids,
                      size_t limit, bool verify = false, std::vector<int>* trace = nullptr,
-                     Sampling* sampling = nullptr) {
+                     Sampling* sampling = nullptr, bool* paused = nullptr) {
     if (ids.empty() || ids.size() >= decoder.Capacity()) throw std::runtime_error("Invalid GSQ prompt length");
     limit = std::min(limit,decoder.Capacity()-ids.size());
     const size_t cached = sampling ? decoder.BeginPrompt(ids) : 0;
@@ -201,9 +232,16 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     const bool greedy = !verify && (!sampling || !sampling->temperature);
     int winner = -1;
     for (size_t i = cached; i + 1 < ids.size();) {
-        if (sampling && cancelled()) return {};
+        if (sampling && cancelled()) {
+            // The last block is complete, including its token history. No
+            // generated text has entered the cache. BeginPrompt will check
+            // all these IDs before resuming even when the client retries.
+            if (paused) *paused = true;
+            return {};
+        }
+        const size_t previous = i;
         i += decoder.Prefill(ids.data() + i, ids.size() - 1 - i);
-        if (sampling && i % 64 == 0) std::cout << "prefill" << std::endl;
+        if (sampling && previous / 64 != i / 64) std::cout << "prefill" << std::endl;
     }
     if (sampling && cancelled()) return {};
     if (greedy) winner = decoder.StepGreedy(ids.back(), logits);
@@ -280,10 +318,13 @@ void worker(ArcDecoder& decoder, const Tokenizer& tokenizer, bool resident) {
     std::setvbuf(stdin,nullptr,_IONBF,0);
     std::cout << "ready " << decoder.Capacity() << std::endl;
     std::string header;
+    bool paused = false;
     while (std::getline(std::cin,header)) {
-        if (header == "reset") {
-            decoder.Reset();
-            std::cout << "reset" << std::endl;
+        if (header == "reset" || header == "cancel") {
+            if (header == "reset" || !paused) decoder.Reset();
+            else std::cerr << "Paused prompt at " << decoder.Position() << " tokens\n";
+            paused = false;
+            std::cout << header << std::endl;
             continue;
         }
         std::istringstream in(header);
@@ -302,7 +343,7 @@ void worker(ArcDecoder& decoder, const Tokenizer& tokenizer, bool resident) {
             std::cout << "length" << std::endl;
             continue;
         }
-        generate(decoder,tokenizer,ids,limit,false,nullptr,&s);
+        generate(decoder,tokenizer,ids,limit,false,nullptr,&s,resident ? &paused : nullptr);
         // The 192-slot backend cannot resume a request. Release its host KV
         // pages immediately instead of retaining them until the next chat.
         if (!resident) decoder.Reset();
@@ -380,6 +421,7 @@ int main(int argc, char** argv) try {
             if (scalar != checkpoints(decoder, tokenizer, true))
                 throw std::runtime_error("Four-row prefill changed resident logits");
             std::cerr << "Prefill exact at " << scalar.size() << " checkpoints\n";
+            check_prompt_blocks(decoder, tokenizer);
             check_prefix_reuse(decoder, tokenizer);
         }
         const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);

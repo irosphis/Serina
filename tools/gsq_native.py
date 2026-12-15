@@ -118,17 +118,18 @@ class Worker:
             self.child.kill()
             await self.child.wait()
 
-    async def reset(self):
+    async def reset(self, *, disconnected=False):
         # A disconnected client may leave unread token frames in the pipe.
         # Drain through the explicit acknowledgement before admitting another request.
-        self.child.stdin.write(b"reset\n")
+        action = "cancel" if disconnected and self.backend == "gsq-fast" else "reset"
+        self.child.stdin.write((action + "\n").encode())
         await self.child.stdin.drain()
-        while await self.read() != "reset":
+        while await self.read() != action:
             pass
 
-    async def clear_prefix(self):
+    async def synchronize(self, *, disconnected=False):
         try:
-            await asyncio.wait_for(self.reset(), 10)
+            await asyncio.wait_for(self.reset(disconnected=disconnected), 10)
         except BaseException:
             # A lost reset acknowledgement leaves the pipe out of sync.
             self.child.stdin.close()
@@ -142,6 +143,7 @@ class Worker:
             raise ValueError("Expected a string user identifier")
         self.busy = True
         pending = False
+        disconnected = False
         try:
             await gsq_search.prepare(params)
             tools = Tools(params)
@@ -149,7 +151,7 @@ class Worker:
             if self.backend == "gsq-fast" and user != self.last_user:
                 # Keep an optional OpenAI user identifier out of the worker
                 # protocol. Clear the single prefix before switching users.
-                await self.clear_prefix()
+                await self.synchronize()
                 self.last_user = user
             self.child.stdin.write(payload)
             pending = True
@@ -168,10 +170,13 @@ class Worker:
             result = await self.respond(request, params, n_prompt, cached, tools)
             pending = False
             return result
+        except (asyncio.CancelledError, ConnectionResetError):
+            disconnected = True
+            raise
         finally:
             try:
                 if pending:
-                    await self.clear_prefix()
+                    await self.synchronize(disconnected=disconnected)
             finally:
                 self.busy = False
 

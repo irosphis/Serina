@@ -14,7 +14,7 @@ $env:AILA_KV_QUANT = "0"
 
 ## Serina native launcher
 
-The NF4 CLI and worker use the settings below. All GSQ services use 262144 tokens independently of the NF4 context setting. The single `gsq-fast` worker retains one matching conversation prefix. Its first 65536 positions use device KV storage before continuing on the host. A service restart invalidates the prefix. The Vulkan backend ignores `SERINA_TPS`. The native GSQ decoder defaults to 192 expert slots per layer. Its standalone CLI accepts `--slots` and `--context` and reads the tokenizer from `SERINA_MODEL_DIR` (default `models/weights`). The service uses the pinned tokenizer at `models/weights/tokenizer-compat` and passes no API key to the decoder. MTP parity checking is confined to the CLI test harness.
+The NF4 CLI and worker use the settings below. All GSQ services use 262144 tokens independently of the NF4 context setting. The single `gsq-fast` worker retains one matching conversation prefix. Its first 81920 positions use device KV storage before continuing on the host. A disconnect during prompt ingestion can retain completed blocks for an exact retry. A change of user, cancellation during generation or service restart invalidates the prefix. The Vulkan backend ignores `SERINA_TPS`. The native GSQ decoder defaults to 192 expert slots per layer. Its standalone CLI accepts `--slots` and `--context` and reads the tokenizer from `SERINA_MODEL_DIR` (default `models/weights`). The service uses the pinned tokenizer at `models/weights/tokenizer-compat` and passes no API key to the decoder. MTP parity checking is confined to the CLI test harness.
 
 | Variable | Serina setting | Effect |
 | --- | --- | --- |
