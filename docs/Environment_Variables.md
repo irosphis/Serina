@@ -16,6 +16,8 @@ $env:AILA_KV_QUANT = "0"
 
 The NF4 CLI and worker use the settings below. All GSQ services use 262144 tokens independently of the NF4 context setting. The single `gsq-fast` worker retains one matching conversation prefix. Its first 81920 positions use device KV storage before continuing on the host. A disconnect during prompt ingestion can retain completed blocks for an exact retry. A change of user, cancellation during generation or service restart invalidates the prefix. The Vulkan backend ignores `SERINA_TPS`. The native GSQ decoder defaults to 192 expert slots per layer. Its standalone CLI accepts `--slots` and `--context` and reads the tokenizer from `SERINA_MODEL_DIR` (default `models/weights`). The service uses the pinned tokenizer at `models/weights/tokenizer-compat` and passes no API key to the decoder. MTP parity checking is confined to the CLI test harness.
 
+The resident CLI accepts `--xmx-prefill` with `--resident`. The service selects the same mode at startup through [`xmx-on` and `xmx-off`](gsq325.md), which manage the local `.local/api/gsq-xmx` marker. The marker is absent by default. This option has no environment variable and leaves `SERINA_TPS` unchanged.
+
 | Variable | Serina setting | Effect |
 | --- | --- | --- |
 | `SERINA_TPS` | 60 | Accepted tokens per second for NF4, `gsq-native`, `gsq-arc` and `gsq-fast`. Reasoning and content share one clock per generation. Prompt processing and the first token have no delay. Short bursts can catch up. This leaves the output budget and hardware power limits unchanged. Set to 0 at process startup for unpaced benchmarks. Raw engines default to 0. |

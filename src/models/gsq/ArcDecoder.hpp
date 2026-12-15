@@ -15,6 +15,7 @@ public:
         size_t slots = 192;
         bool mtp = false;
         bool resident = false;
+        bool xmx = false;
     };
 
     // All GPU resources are destroyed before the caller-owned context and model.

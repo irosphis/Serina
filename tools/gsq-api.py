@@ -220,7 +220,7 @@ def normalize(data):
 def gateway(client, key, native=None):
     public = PUBLIC
     if native:
-        public = dict(PUBLIC, data=[dict(PUBLIC["data"][0], backend=native.backend)])
+        public = dict(PUBLIC, data=[dict(PUBLIC["data"][0], backend=native.backend, xmx_prefill=native.xmx)])
 
     async def prepare(request, response):
         response.headers["Cache-Control"] = "no-store"
@@ -353,7 +353,8 @@ async def serve_sites(runner, stop, child):
 
 
 async def serve_native(key, stop, resident):
-    worker = await gsq_native.Worker.start(CONTEXT, resident)
+    xmx = resident and (ROOT / ".local/api/gsq-xmx").is_file()
+    worker = await gsq_native.Worker.start(CONTEXT, resident, xmx=xmx)
     try:
         runner = web.AppRunner(
             gateway(None, key, worker), access_log=None, handler_cancellation=True, shutdown_timeout=3

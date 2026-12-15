@@ -195,6 +195,7 @@ case "${1:-help}" in
         arc "/serina/native/build/$check_bin" "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
         ;;
     gsq-status) exec python3 -I tools/gsq-switch.py status ;;
+    xmx-on|xmx-off) exec python3 -I tools/gsq-switch.py "$1" ;;
     fast-enable) exec python3 -I tools/gsq-switch.py gsq-fast ;;
     arc-enable) exec python3 -I tools/gsq-switch.py gsq-arc ;;
     gsq-enable) exec python3 -I tools/gsq-switch.py gsq325 ;;
@@ -292,6 +293,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident [--xmx-prefill]] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|xmx-on|xmx-off|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac

@@ -111,7 +111,12 @@ void ArcLinear::Append(const aurex::gsq::List& l, const float* x, float* y) cons
         // live in the corresponding row of the graph scratch array.
         constexpr int scratchStride = sizeof(Scratch) / sizeof(float);
         const int inputStride = x == l.in->ngram ? sizeof(Input) / sizeof(float) : scratchStride;
-        impl->Append(l.cmd, x, y, l.rows, inputStride, scratchStride);
+        if (l.xmx())
+            aurex::append_gguf_prefill_l0(l.ctx, l.cmd, static_cast<aurex::GgufType>(impl->matrix.Type()),
+                                          static_cast<const uint8_t*>(impl->weights.base()), x, y, l.rows,
+                                          outputs, inputs, inputStride, scratchStride, l.workspace, l.workspaceBytes);
+        else
+            impl->Append(l.cmd, x, y, l.rows, inputStride, scratchStride);
     }
     aurex::ze_check(zeCommandListAppendBarrier(l.cmd, nullptr, 0, nullptr), "GSQ projection barrier");
 }

@@ -63,9 +63,9 @@ In low-memory mode, [`ArcMoeLayer`](../src/models/gsq/ArcMoe.cpp) records two co
 
 `gsq-native --resident` and the `gsq-fast` service load all 256 routes in each main layer into identity slots. An in-order Level Zero graph executes mixing, RMS normalization, PLE, the 30 DeltaNet recurrences, sparse attention, top-eight routing and feed-forward projections. A separate command list returns either one greedy token ID or the full vocabulary for sampling. The host supplies token embeddings, rotary coefficients and 16 n-gram lookups. Linux prefetches just the pages covering these lookups. The GGUF shards remain unchanged. At load time Q6_K, Q8_0 and IQ4_XS dense projections separate the original codes or codebook values from their group scales. The split representation takes extra memory. Q4_K and Q5_K use vectorized ESIMD block loads. The Arc tests check reconstructed weights and compare the resulting dot products to the CPU.
 
-The resident decoder records Level Zero lists for 256, 64, 4 and 1 rows. It takes the largest aligned prompt block that fits in the device window and leaves the last token for fresh logits. It uses the single-row path to reach a four-token boundary, for short tails, for decoding and after device handoff. The lists share weights, KV storage and recurrent state. All activations and routing buffers are allocated before recording.
+The resident decoder records Level Zero lists for 256, 64, 16, 4 and 1 rows in FP32. The optional XMX path adds eight lists for multiples of 128 through 1,024. It takes the largest aligned prompt block that fits in the device window and leaves the last token for fresh logits. It uses the single-row path to reach a four-token boundary, for short tails, for decoding and after device handoff. The lists share weights, KV storage and recurrent state. All activations and routing buffers are allocated before recording.
 
-For wide blocks, dense projections reuse each decoded weight across eight FP32 input rows. Convolutions and DeltaNet updates preserve sequence order. Aligned rows pool raw index keys from groups of four in activation scratch. Each query sees only preceding keys and its own position. During single-row execution a four-slot ring holds partial keys. The router computes the top eight experts for each row. The GPU groups pairs of row and rank by expert, sharing decoded IQ weights across up to four pairs. It writes results to the original slots and merges in rank order, including the Q8_0 shared expert. This keeps the FP32 reduction order independent of atomic slot assignment. Blocks of four or fewer use the original per-row expert path.
+For wide FP32 blocks, dense projections reuse each decoded weight across eight input rows. Convolutions and DeltaNet updates preserve sequence order. Aligned rows pool raw index keys from groups of four in activation scratch. Each query sees only preceding keys and its own position. During single-row execution a four-slot ring holds partial keys. The router computes the top eight experts for each row. The GPU groups pairs of row and rank by expert, sharing decoded IQ weights across up to four pairs. It writes results to the original slots and merges in rank order, including the Q8_0 shared expert. This keeps the FP32 reduction order independent of atomic slot assignment. Blocks of four or fewer use the original per-row expert path.
 
 The device stores up to 81,920 encoded rows per full attention layer, 838.32 MiB across ten caches including index keys and pooling scratch. A complete pool contains four consecutive raw index keys averaged before normalization and rotary encoding. A device threshold search keeps the 512 highest-scoring pools in chronological order, breaking ties by original position. The current partial pool stays visible. Attention merges 16 partial softmax results per head. On the next token beyond the device limit the decoder copies encoded rows, pooled index keys, convolution histories and recurrent state into the host implementation once. It processes the rest of that request in low-memory mode with weights still resident. Resets reuse the graph and restart at position zero. The host continuation processes one position at a time.
 
@@ -83,6 +83,47 @@ Before answering, the worker saves the 30 recurrent matrices, convolution histor
 
 During prompt ingestion the worker checks for cancellation between blocks. It sends one SSE comment for each block crossing one or more 64-token boundaries. When the client disconnects, the gateway drains the worker pipe through a `cancel` acknowledgement. Only a worker paused in the prompt loop can retain completed blocks. A retry is subject to the same exact prefix check as a follow-up. This can reduce repeated work under a fixed client timeout. A heartbeat alone cannot extend a client's absolute deadline.
 
+#### Optional XMX prefill on the 80K build
+
+The native resident decoder accepts `--xmx-prefill`. For a new prompt with at least 2,048 tokens before the final logit token, the decoder uses XMX for eligible blocks on the GPU. It counts already consumed tokens when selecting the precision. The final partial block below 128 rows, short prompts, decoding and the host continuation use the FP32 path. This setting leaves the model files, context limits and output pacing unchanged.
+
+The design combines Aila's fixed GPU execution graphs with the idea of staging expert inputs in reusable buffers from the [Strata review](engines.md). All routed weights fit on this card. No CPU expert offload, Strata binary or weight conversion is required.
+
+* Aila records fixed-address command lists and shares the norm and convolution weights between graphs. The Aurex projection path expands one GGUF matrix at a time and packs the strided activations as FP16. Its XMX GEMM accumulates in FP32. The output is returned to the original row stride.
+* The expert stage groups token and rank pairs by expert. Each subgroup reconstructs two IQ octets per lane into a matrix operand, then reuses it across four groups of eight rows. The Q8_0 shared expert has its own slots. Packed inputs use the inactive output buffer of the other projection. SwiGLU and rank-ordered merges retain FP32 arithmetic.
+* For blocks of at least 64 rows the convolution reads preceding inputs directly and commits the final three after a barrier. DeltaNet still consumes each recurrent row in chronological order. Eight query heads can share K and V reads while retaining individual softmax reductions. Windows of 64 rows reuse the same attention workspace. The expert storage is also used for dense projection and attention scratch in disjoint execution phases.
+
+In intermediate 8K runs the dense XMX projections reached 488 input tokens/s. Grouping the routed experts into 32-row tiles reached 802. Sharing attention reads, preparing the convolution in parallel and expanding the graph sizes reached 1,030. Packing expert inputs for the matrix loads and reducing tail work brought the final result above 1,180. Some intermediate measurements include GPU timing instrumentation. Use the final paired runs for comparisons.
+
+The back-to-back A770 runs below used the same 8,192-token inventory prompt as the earlier grouped measurement. All had warmup, zero cache hits, greedy decoding, reasoning off and 64 generated tokens paced at 60 tokens/s. Throughput is input length divided by first-token latency. Board energy and mean power span the first through last samples with more than 14,000 MiB resident, sampled every 0.2 s. These figures include generation and exclude most of model loading.
+
+| Measurement | Previous 48f41d0 | Current FP32 | XMX | XMX repeat |
+| --- | ---: | ---: | ---: | ---: |
+| First token (s) | 25.1715 | 23.4495 | 6.9046 | 6.9090 |
+| Prompt tokens/s | 325.45 | 349.35 | 1186.45 | 1185.69 |
+| Output tokens/s | 60.00 | 60.00 | 60.00 | 60.00 |
+| Peak worker VRAM (MiB) | 15062 | 15012 | 15195 | 15195 |
+| Peak process RSS (MiB) | 13755 | 13757 | 13802 | 13801 |
+| Peak GPU temperature (°C) | 68 | 72 | 69 | 73 |
+| Mean board power (W) | 189.11 | 189.24 | 181.26 | 183.45 |
+| Board energy (Wh) | 1.366 | 1.282 | 0.386 | 0.400 |
+
+All runs recovered `KJ-7826`. The two FP32 runs produced the same text. The two XMX runs agreed with each other and differed from FP32 in the explanation. There were no sampled thermal or PL1 flags or swap writes. The 1,000 input tokens/s target was met on this test. The 1,600 stretch target remains open. The default is FP32.
+
+**Precision checks.** The resident self-test retains the five host comparisons, eight serial comparisons and cache checks. With XMX enabled it also compares all 248,320 scores at four checkpoints across different XMX partitions of the same token sequence. These matched exactly. The operator suite checks six routed IQ formats plus shared Q8_0, dense formats with padding and strided output, and causal attention across the 64-row scratch boundary.
+
+FP16 operands can change routing and subsequent tokens. Applying mixed precision indiscriminately to short repeated prompts failed the original FP32 comparison. At one checkpoint only two of the top five matched. In a separate diagnostic, teacher forcing 48 FP32 greedy successors after the inventory prompt produced 46 matching first choices and mean KL divergence 0.00488. Three shorter fixtures of 589, 1,525 and 1,883 tokens produced 0.04622, 0.01022 and 0.01504 when forced through the experimental path. They now use FP32. These checks measure numerical consistency on specific inputs. No general model-quality score is implied.
+
+**Streaming HTTP.** The client on the server used its private Tailscale address. The synthetic tool history contains 14 function results and requires no external searches. The longest test repeats the inventory with the retrieval code present just once. All six requests retrieved the code. These runs measure local server behavior and exclude a phone's network latency.
+
+| Input | Prior first content | XMX first content | Input tokens/s | Follow-up first content | Reused tokens | Mean board power | Peak GPU temperature |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 inventory | 25.326 s | 6.9403 s | 1180.35 | 0.1912 s | 8,255 / 8,280 | 181.00 W | 71 °C |
+| 46,810 tool history | 147.340 s | 38.6895 s | 1209.89 | 0.1864 s | 46,822 / 46,841 | 187.65 W | 74 °C |
+| 69,460 inventory | 218.538 s | 57.9379 s | 1198.87 | 0.2583 s | 69,491 / 69,512 | 188.56 W | 77 °C |
+
+Power covers each first HTTP request including generation. No thermal or PL1 flags or swap writes were observed. After disconnecting during ingestion of the 8K prompt, a retry reused 5,120 tokens and began in 2.9902 s. The streamed text chunks matched the uninterrupted request. Switching users discarded the saved prefix. Three 384-token Chinese answers had median first content of 0.240 s and median output throughput of 60.00 tokens/s. The 256K setting is the total request window. These measurements stay inside the 80K device cache.
+
 #### Grouped prompt measurements on the 80K build
 
 The paired CLI runs below used one A770 16 GB, the same two GSQ-RCO shards and an 8,192-token inventory document with a code near the beginning. Both runs used warmup, no cached prefix, greedy decoding, reasoning off and a 60 tokens/s output cap. Both returned `KJ-7826` and the same 64-token answer. Prompt throughput here is input length divided by time to first token.
@@ -98,7 +139,7 @@ The paired CLI runs below used one A770 16 GB, the same two GSQ-RCO shards and a
 | Mean board power | 184.85 W | 189.40 W |
 | Board energy | 3.374 Wh | 1.380 Wh |
 
-The input ran 2.56× faster in this pair. Board counters span the first to last samples with over 14,000 MiB of worker VRAM resident, approximately the prompt and decode phases. Sampling was every 0.2 s. No thermal or PL1 flags or swap writes were observed. These figures exclude most model loading time. The 1,000 input tokens/s target remains open.
+The input ran 2.56× faster in this pair. Board counters span the first to last samples with over 14,000 MiB of worker VRAM resident, approximately the prompt and decode phases. Sampling was every 0.2 s. No thermal or PL1 flags or swap writes were observed. These figures exclude most model loading time.
 
 A streaming HTTP client on the server used the private Tailscale address. First content arrived at 25.326 s with no cached input. The next request reused 8,255 of 8,280 input tokens and began at 0.255 s. In a separate run the client disconnected after four prefill comments. The retry reused 1,280 tokens and began at 21.689 s. Switching users then produced zero cached tokens. The interrupted and uninterrupted reads returned identical text chunks, matching the earlier build.
 

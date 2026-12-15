@@ -91,11 +91,12 @@ void check_projections(aurex::Context& ctx, const Model& model) {
 
 void check_graph(aurex::Context& ctx) {
     using namespace aurex::gsq;
-    aurex::DeviceArena arena(ctx, 48 << 20);
+    aurex::DeviceArena arena(ctx, sizeof(KV) + sizeof(History) + sizeof(Attention) + sizeof(Scratch) + (2u << 20));
     Commands c(ctx);
     auto* s = static_cast<Scratch*>(arena.allocate(sizeof(Scratch)));
     auto* input = static_cast<Input*>(arena.allocate(sizeof(Input)));
     auto* kv = static_cast<KV*>(arena.allocate(sizeof(KV)));
+    auto* work = static_cast<Attention*>(arena.allocate(sizeof(Attention)));
     auto* h = static_cast<History*>(arena.allocate(sizeof(History)));
     auto* r = static_cast<Route*>(arena.allocate(sizeof(Route)));
     auto* weights = static_cast<float*>(arena.allocate(1 << 20));
@@ -109,7 +110,7 @@ void check_graph(aurex::Context& ctx) {
     list.add();
     list.ple(weights, weights, weights, weights, conv);
     list.delta(weights, weights, weights, weights, h);
-    list.attention(weights, weights, weights, weights, kv);
+    list.attention(weights, weights, weights, weights, kv, work);
     list.route(scores, r, 8192, 6144, 4096);
     list.greedy(weights, s->x, reinterpret_cast<int*>(s->result));
     aurex::ze_check(zeCommandListClose(c.list), "GSQ graph test close");
@@ -128,7 +129,7 @@ void check_graph(aurex::Context& ctx) {
         check(route->gu[i] == size_t(i) * 8192 && route->weights[i] == 0.125f, "Router tie or weight mismatch");
 
     Commands att(ctx);
-    List{ctx, att.list, s, input}.attention(weights, weights, weights, weights, kv);
+    List{ctx, att.list, s, input}.attention(weights, weights, weights, weights, kv, work);
     aurex::ze_check(zeCommandListClose(att.list), "GSQ attention close");
     std::fill_n(values, 8192, 1.f);
     ctx.copy_sync(weights, values, 8192 * sizeof(float));

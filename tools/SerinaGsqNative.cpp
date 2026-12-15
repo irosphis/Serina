@@ -124,6 +124,37 @@ void check_prompt_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
 }
 
 
+// Verify partition invariance at the same precision. Switching to FP16
+// operands is not bit-identical to serial FP32, even with FP32 accumulation.
+void check_xmx_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+    std::string text;
+    for (int i = 0; i < 512; ++i)
+        text += "第" + std::to_string(i) + "号记录，保留前后文并回答编号。\n";
+    const auto ids = chat(tokenizer, text, false);
+    constexpr size_t prefix = 2048;
+    if (ids.size() < prefix + 2048) throw std::runtime_error("Incomplete XMX test input");
+    auto run = [&](size_t chunk) {
+        decoder.Reset();
+        Checkpoints points;
+        size_t pos = 0;
+        for (const size_t target : {prefix, prefix + 1024, prefix + 1920, prefix + 2047}) {
+            while (pos < target) {
+                const size_t count = pos < prefix ? target - pos : std::min(chunk, target - pos);
+                const size_t taken = decoder.Prefill(ids.data() + pos, count);
+                if ((pos == 0 && taken != 1024) || (pos >= prefix && pos % 4 == 0 && count >= 128 &&
+                    taken != count / 128 * 128))
+                    throw std::runtime_error("Unexpected XMX prompt block");
+                pos += taken;
+            }
+            decoder.Step(ids[pos++], &points.emplace_back());
+        }
+        return points;
+    };
+    const auto wide = run(1024);
+    if (wide != run(128)) throw std::runtime_error("XMX prompt partition changed logits");
+    std::cerr << "XMX partitions exact at " << wide.size() << " checkpoints\n";
+}
+
 void check_prefix_reuse(ArcDecoder& decoder, const Tokenizer& tokenizer) {
     auto first = chat(tokenizer, "请记住编号 KJ-7826。", true);
     const auto suffix = tokenizer.encode("</think>已记住。<|im_end|>\n<|im_start|>user\n编号是什么？<|im_end|>\n");
@@ -360,6 +391,7 @@ int main(int argc, char** argv) try {
     for (int i = 4; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--no-think") thinking = false;
+        else if (arg == "--xmx-prefill") opts.xmx = true;
         else if (arg == "--resident") {
             opts.resident = true;
             opts.slots = 256;
@@ -373,6 +405,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--prompt" && i+1 < argc) prompt = argv[++i];
         else throw std::invalid_argument("Unknown or incomplete GSQ argument " + std::string(arg));
     }
+    if (opts.xmx && !opts.resident) throw std::invalid_argument("--xmx-prefill requires --resident");
     if (opts.resident && (opts.mtp || opts.slots != 256))
         throw std::invalid_argument("Resident mode requires all 256 experts and disables MTP");
     if (serve && (selfTest || opts.mtp || !prompt.empty())) throw std::invalid_argument("Worker mode is exclusive");
@@ -400,7 +433,7 @@ int main(int argc, char** argv) try {
     Checkpoints reference;
     if (opts.resident && selfTest) {
         auto base = opts;
-        base.resident = false;
+        base.resident = base.xmx = false;
         ArcDecoder plain(ctx, model, base);
         ArcDecoder::Logits scores;
         plain.Step(tokenizer.im_start_id(), &scores);
@@ -423,6 +456,7 @@ int main(int argc, char** argv) try {
             std::cerr << "Prefill exact at " << scalar.size() << " checkpoints\n";
             check_prompt_blocks(decoder, tokenizer);
             check_prefix_reuse(decoder, tokenizer);
+            if (opts.xmx) check_xmx_blocks(decoder, tokenizer);
         }
         const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);
         const auto city = generate(decoder,tokenizer,chat(tokenizer,"法国的首都是哪里？只回答城市名。",false),16);

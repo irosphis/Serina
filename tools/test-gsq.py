@@ -153,6 +153,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
               patch.object(asyncio, "create_subprocess_exec", return_value=child) as start):
             worker = await api.gsq_native.Worker.start(api.CONTEXT, resident=True)
         self.assertIn("--resident", start.call_args.args)
+        self.assertNotIn("--xmx-prefill", start.call_args.args)
         env = start.call_args.kwargs["env"]
         self.assertEqual(env["SERINA_TPS"], "60")
         self.assertNotIn("AILA_SERVER_API_KEY", env)
@@ -161,6 +162,23 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             r = await client.get(api.MODELS, headers=AUTH)
             model = (await r.json())["data"][0]
             self.assertEqual((model["backend"], model["context_length"]), ("gsq-fast", 262144))
+
+    async def test_xmx_prefill(self):
+        child = Mock()
+        child.stdout = asyncio.StreamReader()
+        child.stdout.feed_data(f"ready {api.CONTEXT}\n".encode())
+        with (patch.object(api.gsq_native, "check"),
+              patch.object(asyncio, "create_subprocess_exec", return_value=child) as start):
+            with self.assertRaises(ValueError):
+                await api.gsq_native.Worker.start(api.CONTEXT, xmx=True)
+            worker = await api.gsq_native.Worker.start(api.CONTEXT, resident=True, xmx=True)
+        self.assertIn("--xmx-prefill", start.call_args.args)
+        self.assertIn("--resident", start.call_args.args)
+        async with TestClient(TestServer(api.gateway(None, b"demo", worker))) as client:
+            r = await client.get(api.MODELS, headers=AUTH)
+            model = (await r.json())["data"][0]
+            self.assertTrue(model["xmx_prefill"])
+            self.assertEqual(model["backend"], "gsq-fast")
 
     async def test_native(self):
         child = Mock()
@@ -270,6 +288,30 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.endswith(b"<|im_start|>assistant\n<think></think>"))
         self.assertIn(b"<think></think>old reply", text)
         self.assertIn("新问题".encode(), text)
+
+    def test_xmx_rollback(self):
+        testdir = Path(self.tmp.name)
+        flag = testdir / "gsq-xmx"
+        with (
+            patch.multiple(deploy, CONFIG=testdir, SELECTOR=testdir / "backend"),
+            patch.object(deploy, "systemctl"),
+            patch.object(deploy, "wait_idle"),
+            patch.object(deploy, "active", return_value=True),
+            patch.object(deploy, "idle", return_value=True),
+            patch.object(deploy, "status"),
+            patch.object(deploy, "health", side_effect=[RuntimeError("simulated failure"), None, None, None]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "gsq-fast"):
+                deploy.switch("xmx-on")
+            deploy.write_selector("gsq-fast")
+            with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                deploy.switch("xmx-on")
+            self.assertFalse(flag.exists())
+            deploy.switch("xmx-on")
+            self.assertTrue(flag.exists())
+            deploy.switch("xmx-off")
+            self.assertFalse(flag.exists())
+            self.assertEqual(deploy.selected(), "gsq-fast")
 
     def test_rollback(self):
         testdir = Path(self.tmp.name)

@@ -72,6 +72,8 @@ def status():
         details = request("/v1/models")
         model = next(m for m in details["data"] if m["id"] == "serina")
         print("在线模型", model.get("backend", "nf4"), "| 上下文", model.get("context_length"))
+        if model.get("backend") == "gsq-fast":
+            print("长提示 XMX 混合精度", "已启用" if model.get("xmx_prefill") else "已关闭")
 
 
 def request(path, body=None, auth=True):
@@ -122,6 +124,8 @@ def health(target, smoke=False):
         target in GSQ and model.get("context_length") != 262144
     ):
         raise RuntimeError("Backend or context mismatch")
+    if target == "gsq-fast" and model.get("xmx_prefill", False) != (CONFIG / "gsq-xmx").is_file():
+        raise RuntimeError("Unexpected XMX prefill mode")
     if smoke:
         response = request(
             "/v1/chat/completions",
@@ -149,6 +153,22 @@ def locked_switch(target):
     original = selected()
     if original not in BACKENDS:
         raise RuntimeError("Unknown original backend")
+    if target in ("xmx-on", "xmx-off"):
+        if original != "gsq-fast":
+            raise RuntimeError("XMX 仅用于 gsq-fast，请先运行 bash serina.sh fast-enable")
+        flag = CONFIG / "gsq-xmx"
+        if flag.is_file() == (target == "xmx-on"):
+            status()
+            return
+
+        def update(enabled):
+            if enabled:
+                flag.touch(exist_ok=False)
+            else:
+                flag.unlink()
+
+        restart_checked(original, original, lambda: update(target == "xmx-on"), lambda: update(target == "xmx-off"))
+        return
     if target == original:
         status()
         return
@@ -167,16 +187,20 @@ def locked_switch(target):
             size, rel = line.split()
             if (ROOT / "models/weights" / rel).stat().st_size != int(size):
                 raise RuntimeError("Incomplete NF4 files")
+    restart_checked(original, target, lambda: write_selector(target), lambda: write_selector(original))
+
+
+def restart_checked(original, target, apply, restore):
     wait_idle()
     if not active() or not idle():
         raise RuntimeError("API busy or stopped")
+    apply()
     try:
-        write_selector(target)
         systemctl("restart")
         health(target, smoke=target in GSQ)
     except BaseException:
         print(f"切换未通过，恢复 {original}", flush=True)
-        write_selector(original)
+        restore()
         systemctl("restart")
         health(original)
         raise
@@ -189,7 +213,7 @@ if __name__ == "__main__":
     arg = sys.argv[1]
     if arg == "status":
         status()
-    elif arg in BACKENDS:
+    elif arg in (*BACKENDS, "xmx-on", "xmx-off"):
         switch(arg)
     else:
-        raise SystemExit("Use status, nf4, gsq325, gsq-arc or gsq-fast")
+        raise SystemExit("Use status, nf4, gsq325, gsq-arc, gsq-fast, xmx-on or xmx-off")

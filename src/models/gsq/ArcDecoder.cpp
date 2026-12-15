@@ -1,6 +1,7 @@
 #include "ArcDecoder.hpp"
 #include "ArcLinear.hpp"
 #include "ArcCommands.hpp"
+#include <unordered_map>
 #include <aurex/ops_gsq.hpp>
 #include <aurex/memory.hpp>
 
@@ -342,12 +343,17 @@ struct Resident {
     RecurrentState* state;
     std::array<ag::KV*, 10> caches{};
     float* logits;
-    static constexpr size_t Batch = ag::MaxRows, Medium = 64;
+    static constexpr size_t Batch = ag::MaxRows, Exact = 256, Tile = 128, Medium = 64, Small = 16;
+    static_assert(sizeof(ag::ExpertBatch) >= sizeof(ag::Attention) * ag::AttentionRows);
     static constexpr size_t Pool = SparseAttention::Pool;
-    // Fixed recurrent state, logits and per-list norm/conv parameters.
-    static constexpr size_t FixedBytes = 96u << 20;
+    // Recurrent state, logits and shared norm/conv parameters.
+    static constexpr size_t FixedBytes = 78u << 20;
+    // Attention, projection packing and expert execution are serialized by
+    // the list barriers. Only one of the three needs scratch at any time.
     ag::ExpertBatch* experts;
-    Commands body, prefill, medium, tail, head, greedy;
+    std::unordered_map<const void*, float*> uploaded;
+    std::array<std::unique_ptr<Commands>, Batch / Tile> blocks;
+    Commands body, exact, medium, small, tail, head, greedy;
     size_t steps = 0;
     std::vector<int> sequence;
     size_t checkpoint = 0, saveAt = 0;
@@ -355,7 +361,9 @@ struct Resident {
     template <class T> T* alloc(size_t n = 1) { return static_cast<T*>(arena.allocate(n * sizeof(T))); }
 
     template <class Array> float* upload(const Array& data) {
-        auto* ptr = alloc<float>(data.size());
+        auto [it, inserted] = uploaded.try_emplace(data.data());
+        if (!inserted) return it->second;
+        auto* ptr = it->second = alloc<float>(data.size());
         std::memcpy(stage.data(), data.data(), sizeof(data));
         ctx.copy_sync(ptr, stage.data(), sizeof(data));
         return ptr;
@@ -369,8 +377,8 @@ struct Resident {
         l.mix();
     }
 
-    void Record(Commands& commands, int rows, Layers& layers, Ple& ple) {
-        const ag::List l{ctx, commands.list, s, in, rows};
+    void Record(Commands& commands, int rows, Layers& layers, Ple& ple, bool xmx = false) {
+        const ag::List l{ctx, commands.list, s, in, rows, xmx ? experts : nullptr, xmx ? sizeof(*experts) : 0};
         commands.Copy(in, input.data(), sizeof(*in) * rows);
         commands.Barrier();
         l.embed();
@@ -392,7 +400,8 @@ struct Resident {
                 f.indexK.Append(l, s->x, s->lo);
                 f.indexQ.Append(l, s->x, s->iq);
                 auto* kv = caches.at(a++);
-                l.attention(upload(f.qNorm), upload(f.kNorm), upload(f.iqNorm), upload(f.ikNorm), kv);
+                l.attention(upload(f.qNorm), upload(f.kNorm), upload(f.iqNorm), upload(f.ikNorm), kv,
+                            reinterpret_cast<ag::Attention*>(experts));
                 f.output.Append(l, s->intermediate, s->result);
             } else {
                 auto& d = *layer.recurrent;
@@ -409,20 +418,27 @@ struct Resident {
         aurex::ze_check(zeCommandListClose(commands.list), "GSQ body close");
     }
 
-    Resident(aurex::Context& context, Layers& layers, Ple& ple, Mixer& mixer, ArcLinear& lm)
+    Resident(aurex::Context& context, Layers& layers, Ple& ple, Mixer& mixer, ArcLinear& lm, bool xmx)
         : ctx(context), arena(ctx, FixedBytes + 10 * sizeof(ag::KV) + sizeof(ag::ExpertBatch) +
-                              Batch * (sizeof(ag::Scratch) + sizeof(ag::Input))),
-          input(ctx, Batch * sizeof(ag::Input)),
+                              (xmx ? Batch : Exact) * (sizeof(ag::Scratch) + sizeof(ag::Input))),
+          input(ctx, (xmx ? Batch : Exact) * sizeof(ag::Input)),
           output(ctx, ArcDecoder::Vocab * sizeof(float)), stage(ctx, sizeof(ag::KV)), saved(ctx, sizeof(RecurrentState)),
-          s(alloc<ag::Scratch>(Batch)), in(alloc<ag::Input>(Batch)), state(alloc<RecurrentState>()),
+          s(alloc<ag::Scratch>(xmx ? Batch : Exact)), in(alloc<ag::Input>(xmx ? Batch : Exact)), state(alloc<RecurrentState>()),
           logits(alloc<float>(ArcDecoder::Vocab)),
-          experts(alloc<ag::ExpertBatch>()), body(ctx), prefill(ctx), medium(ctx), tail(ctx),
+          experts(alloc<ag::ExpertBatch>()),
+          body(ctx), exact(ctx), medium(ctx), small(ctx), tail(ctx),
           head(ctx), greedy(ctx) {
         for (auto& layer : layers) layer->moe.LoadResident();
         for (auto& cache : caches) cache = alloc<ag::KV>();
         Record(body, 1, layers, ple);
-        Record(prefill, Batch, layers, ple);
+        Record(exact, Exact, layers, ple);
+        for (size_t n = Tile; xmx && n <= Batch; n += Tile) {
+            auto& graph = blocks[n / Tile - 1];
+            graph = std::make_unique<Commands>(ctx);
+            Record(*graph, int(n), layers, ple, true);
+        }
         Record(medium, Medium, layers, ple);
+        Record(small, Small, layers, ple);
         Record(tail, Pool, layers, ple);
         const ag::List h{ctx, head.list, s, in};
         MixerGraph(h, mixer);
@@ -436,6 +452,7 @@ struct Resident {
         aurex::ze_check(zeCommandListClose(greedy.list), "GSQ greedy close");
         head.Copy(output.data(), logits, output.size());
         aurex::ze_check(zeCommandListClose(head.list), "GSQ head close");
+        uploaded.clear();
         Reset();
     }
 
@@ -474,9 +491,11 @@ struct Resident {
         }
     }
 
-    void Run(size_t rows, ArcDecoder::Logits* result, int* winner) {
+    void Run(size_t rows, ArcDecoder::Logits* result, int* winner, bool xmx = false) {
         try {
-            auto list = rows == Batch ? prefill.list : rows == Medium ? medium.list : rows == Pool ? tail.list : body.list;
+            auto list = xmx ? blocks[rows / Tile - 1]->list : rows == Exact ? exact.list :
+                        rows == Medium ? medium.list : rows == Small ? small.list :
+                        rows == Pool ? tail.list : body.list;
             ctx.execute_command_list(list, !result && !winner);
             if (winner) {
                 ctx.execute_command_list(greedy.list, true);
@@ -550,10 +569,12 @@ struct ArcDecoder::Impl {
             throw std::invalid_argument("Context exceeds the native 1M limit");
         for (size_t i = 0; i < layers.size(); ++i)
             layers[i] = std::make_unique<Layer>(ws,ms,m,i,"blk."+std::to_string(i)+".",options);
+        if (opts.xmx && !opts.resident)
+            throw std::invalid_argument("XMX prefill requires resident mode");
         if (opts.resident) {
             if (opts.slots != Model::Experts || opts.mtp)
                 throw std::invalid_argument("Resident mode requires 256 slots and no MTP");
-            resident = std::make_unique<Resident>(ctx, layers, ple, head, lm);
+            resident = std::make_unique<Resident>(ctx, layers, ple, head, lm, opts.xmx);
             resident->sequence.reserve(opts.context);
         }
         if (opts.mtp) draft = std::make_unique<Draft>(ws,ms,m,opts);
@@ -596,7 +617,8 @@ struct ArcDecoder::Impl {
     size_t Prefill(const int* ids, size_t count) {
         constexpr size_t pool = Resident::Pool;
         constexpr size_t block = Resident::Batch;
-        constexpr size_t medium = Resident::Medium;
+        constexpr size_t medium = Resident::Medium, small = Resident::Small;
+        constexpr size_t tile = Resident::Tile, exact = Resident::Exact;
         static_assert(ag::Capacity % block == 0 && block % medium == 0 && medium % pool == 0);
         if (!count) return 0;
         if (!ids) throw std::invalid_argument("Missing GSQ prompt tokens");
@@ -609,7 +631,12 @@ struct ArcDecoder::Impl {
             return 1;
         }
         const size_t available = std::min(count, ag::Capacity - pos);
-        const size_t batch = available >= block ? block : available >= medium ? medium : pool;
+        // Short prompts stay on the FP32 path. Use the full prompt length,
+        // so the precision of a long retry does not depend on its cache hit.
+        const bool xmx = options.xmx && pos + count >= 2048 && available >= tile;
+        const size_t batch = xmx ? std::min(available, block) / tile * tile :
+                             available >= exact ? exact : available >= medium ? medium :
+                             available >= small ? small : pool;
         valid = false;
         for (size_t i = 0; i < batch; ++i) {
             if (ids[i] < 0 || size_t(ids[i]) >= Vocab) throw std::out_of_range("GSQ token id");
@@ -618,7 +645,7 @@ struct ArcDecoder::Impl {
             resident->Stage(i, pos, embedding, Ngram(ids[i]));
             ++pos;
         }
-        resident->Run(batch, nullptr, nullptr);
+        resident->Run(batch, nullptr, nullptr, xmx);
         resident->Remember(ids, batch);
         valid = true;
         return batch;
