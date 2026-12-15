@@ -217,11 +217,17 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     // Pace accepted tokens inside the worker, including reasoning and
     // non-streamed replies. The first token and prompt ingestion never wait.
     aila::generation::TokenPacer pacer;
+    // The general text decoder hides special tokens. Preserve the two Qwen
+    // function delimiters on the worker pipe so the gateway can validate calls.
+    const int toolOpen = tokenizer.special_token_id("<tool_call>");
+    const int toolClose = tokenizer.special_token_id("</tool_call>");
     auto emit = [&](int id) {
         pacer.Wait();
-        auto piece = tokenizer.decode(id);
-        if (sampling) frame(piece);
+        if (sampling && id == toolOpen) frame("<tool_call>");
+        else if (sampling && id == toolClose) frame("</tool_call>");
+        else if (sampling) frame(tokenizer.decode(id));
         else {
+            const auto piece = tokenizer.decode(id);
             std::cout << piece << std::flush;
             response += piece;
         }

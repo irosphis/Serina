@@ -16,5 +16,5 @@ fi
 echo "$digest  $archive" | sha256sum --check
 if [[ ! -x .local/llama-$release/llama-server ]]; then tar -xzf "$archive" -C .local; fi
 nix-build '<nixpkgs>' -A vulkan-loader -o "$PWD/.local/vulkan-loader"
-nix-build -E 'with import <nixpkgs> {}; python3.withPackages(ps: [ps.aiohttp])' -o "$PWD/.local/gsq-python"
+nix-build -E 'with import <nixpkgs> {}; python3.withPackages(ps: [ps.aiohttp ps.mcp ps.jsonschema ps.ddgs])' -o "$PWD/.local/gsq-python"
 .local/gsq-python/bin/python3 -I tools/gsq-api.py --probe

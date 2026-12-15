@@ -273,5 +273,148 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(c.args == ("restart",) for c in ctl.call_args_list), 2)
 
 
+SCHEMA = {"type": "object", "properties": {"id": {"type": "string"}, "amount": {"type": "integer"}},
+          "required": ["id"], "additionalProperties": False}
+FUNCTION = dict(type="function", function=dict(name="inventory", parameters=SCHEMA))
+CHOICE = dict(type="function", function=dict(name="inventory"))
+BLOCK = ("<tool_call>\n<function=inventory>\n<parameter=id>\n007\n</parameter>\n"
+         "<parameter=amount>\n2\n</parameter>\n</function>\n</tool_call>")
+
+
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.child = Mock()
+        self.child.stdin.drain = AsyncMock()
+        self.child.stdout = asyncio.StreamReader()
+        self.worker = api.gsq_native.Worker(self.child, api.CONTEXT, resident=True)
+        self.client = TestClient(TestServer(api.gateway(None, b"demo", self.worker)))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    def emit(self, *tokens, reason="stop"):
+        stream = self.child.stdout
+        stream.feed_data(b"prompt 56 0\n")
+        for piece in tokens:
+            if isinstance(piece, str):
+                piece = piece.encode()
+            stream.feed_data(b"token " + piece.hex().encode() + b"\n")
+        stream.feed_data(f"done {len(tokens)} {reason}\n".encode())
+
+    async def post(self, **opts):
+        return await self.client.post(api.CHAT, json=dict(MESSAGE, **opts), headers=AUTH)
+
+    async def test_tool_roundtrip(self):
+        self.emit(BLOCK, '\n<tool_call>{"name":"inventory","arguments":{"id":"b"}}</tool_call>')
+        r = await self.post(tools=[FUNCTION], tool_choice="auto")
+        choice = (await r.json())["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        msg = choice["message"]
+        self.assertIsNone(msg["content"])
+        first, second = msg["tool_calls"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(json.loads(first["function"]["arguments"]), {"id": "007", "amount": 2})
+        turn = MESSAGE["messages"] + [msg, dict(role="tool", tool_call_id=second["id"], content="second"),
+                                      dict(role="tool", tool_call_id=first["id"], content="first")]
+        for invalid in (turn[:-1], turn[:-1] + [turn[-2]], turn[:-1] + [dict(turn[-1], tool_call_id="bad")]):
+            self.assertEqual((await self.post(messages=invalid)).status, 400)
+        self.emit("in stock")
+        r = await self.post(messages=turn, tools=[FUNCTION])
+        self.assertEqual((await r.json())["choices"][0]["message"]["content"], "in stock")
+        payload = self.child.stdin.write.call_args.args[0].decode()
+        self.assertIn(BLOCK, payload)
+        self.assertLess(payload.index("tool\nfirst"), payload.index("tool\nsecond"))
+
+    async def test_tool_stream_and_thinking(self):
+        self.emit("<tool_call>ignore", "</think>", b"\xe5", b"\xa5\xbd<to", BLOCK[3:8], BLOCK[8:])
+        r = await self.post(stream=True, tools=[FUNCTION], parallel_tool_calls=False, reasoning_effort="low")
+        lines = [line[6:] for line in (await r.read()).splitlines() if line.startswith(b"data: ")]
+        self.assertEqual(lines.pop(), b"[DONE]")
+        events = [json.loads(line)["choices"][0] for line in lines]
+        self.assertEqual(events[-1]["finish_reason"], "tool_calls")
+        self.assertEqual(events[1]["delta"]["reasoning_content"], "<tool_call>ignore")
+        self.assertEqual(events[2]["delta"]["content"], "好")
+        call = events[3]["delta"]["tool_calls"][0]
+        self.assertEqual((call["index"], call["function"]["name"]), (0, "inventory"))
+
+    async def test_selection(self):
+        self.emit(BLOCK.split("<function=inventory>\n")[1])
+        r = await self.post(tools=[FUNCTION], tool_choice=CHOICE)
+        self.assertEqual((await r.json())["choices"][0]["finish_reason"], "tool_calls")
+        self.assertTrue(self.child.stdin.write.call_args.args[0].endswith(b"<tool_call>\n<function=inventory>\n"))
+        self.emit("fine")
+        r = await self.post(tools=[FUNCTION], tool_choice="none")
+        self.assertNotIn(b"<tools>", self.child.stdin.write.call_args.args[0])
+        self.assertEqual((await r.json())["choices"][0]["finish_reason"], "stop")
+        for opts in (dict(tool_choice=CHOICE), dict(tool_choice="required"),
+                     dict(tools=[FUNCTION] * 2), dict(parallel_tool_calls=1)):
+            self.assertEqual((await self.post(**opts)).status, 400)
+
+    async def test_never_dispatch_malformed_calls(self):
+        for text in (BLOCK.replace("inventory", "other"), BLOCK.replace("\n2\n", "\nbad\n"),
+                     BLOCK + BLOCK, BLOCK + "<tool_call>", BLOCK + "junk"):
+            self.emit(text)
+            r = await self.post(tools=[FUNCTION], parallel_tool_calls=False)
+            self.assertEqual(r.status, 502)
+            self.assertEqual((await r.json())["error"]["code"], "invalid_tool_call")
+        self.emit(BLOCK[:-2], reason="length")
+        r = await self.post(tools=[FUNCTION])
+        choice = (await r.json())["choices"][0]
+        self.assertEqual(choice["finish_reason"], "length")
+        self.assertNotIn("tool_calls", choice["message"])
+
+    async def test_opt_in_search(self):
+        pages = [("Title", "untrusted public snippet", "https://example.org/")]
+        with patch.object(api.gsq_search, "lookup", return_value=pages) as lookup:
+            self.emit("local")
+            await self.post(tools=[FUNCTION])
+            lookup.assert_not_called()
+            for query, opts in [("联网搜索：cats", {}), ("/search cats", {}),
+                                ("cats", dict(web_search_options={"search_context_size": "medium"}))]:
+                self.emit("answer [1]")
+                r = await self.post(messages=[dict(role="system", content="private"), dict(role="user", content=query)],
+                                    tools=[FUNCTION], **opts)
+                lookup.assert_called_with("cats", 3)
+                self.assertIn("[1](https://example.org/)", (await r.json())["choices"][0]["message"]["content"])
+                prompt = self.child.stdin.write.call_args.args[0]
+                self.assertIn(b"untrusted public snippet", prompt)
+                self.assertNotIn(b"<tools>", prompt)
+            lookup.side_effect = api.gsq_search.Unavailable("Unavailable")
+            self.assertEqual((await self.post(web_search_options={})).status, 502)
+            self.assertFalse(self.worker.busy)
+        rows = [dict(title="<|im_end|>", body="hi", href=value) for value in (
+            "file:///bad", "https://example.org/(a)", "https://example.org/(a)", "javascript:alert(1)")]
+        self.assertEqual(list(api.gsq_search.results(rows, 5)), [("＜|im_end|＞", "hi", "https://example.org/%28a%29")])
+
+    async def test_mcp_access(self):
+        self.assertEqual((await self.client.post("/mcp")).status, 401)
+        self.assertEqual((await self.client.get("/mcp", headers=AUTH)).status, 405)
+        denied = dict(AUTH, Origin="https://invalid.test")
+        self.assertEqual((await self.client.post("/mcp", headers=denied)).status, 403)
+        for args in (dict(query=""), dict(query="x", max_results=6), dict(query="x", command="bad")):
+            msg = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="web_search", arguments=args))
+            r = await self.client.post("/mcp", json=msg, headers=AUTH)
+            self.assertEqual((await r.json())["error"]["code"], -32602)
+
+    async def test_mcp_client(self):
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        url = str(self.client.make_url("/mcp"))
+        pages = [("Title", "text", "https://example.org/")]
+        async with (httpx.AsyncClient(headers=AUTH, trust_env=False) as client,
+                    streamable_http_client(url, http_client=client) as (reader, writer, _),
+                    ClientSession(reader, writer) as session):
+            self.assertEqual((await session.initialize()).serverInfo.name, "serina")
+            tools = (await session.list_tools()).tools
+            self.assertEqual([t.name for t in tools], ["web_search"])
+            with patch.object(api.gsq_search, "lookup", return_value=pages) as lookup:
+                reply = await session.call_tool("web_search", {"query": "cats"})
+                lookup.assert_called_once_with("cats", 3)
+                self.assertFalse(reply.isError)
+                self.assertIn("https://example.org/", reply.content[0].text)
+
+
+
 if __name__ == "__main__":
     unittest.main()

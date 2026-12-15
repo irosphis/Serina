@@ -10,6 +10,9 @@ import time
 
 from aiohttp import web
 
+import gsq_search
+from gsq_tools import Tools, ToolOutput, history
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / ".local/native/build/SerinaGsqNative"
 FHS = ROOT / ".local/native-env/bin/serina-arc"
@@ -24,9 +27,12 @@ def check():
         raise RuntimeError("Qwen4 tokenizer-compat missing")
 
 
-def prompt(params):
+def prompt(params, tools=None):
     """Text subset of the pinned Qwen4 chat template, including the effort prefix."""
-    for key in ("tools", "tool_choice", "response_format", "stop", "logit_bias",
+    tools = tools or Tools(params)
+    if params.get("response_format") not in (None, {"type": "text"}):
+        raise ValueError("Unsupported native option response_format")
+    for key in ("stop", "logit_bias",
                 "frequency_penalty", "presence_penalty"):
         if params.get(key):
             raise ValueError(f"Unsupported native option {key}")
@@ -36,32 +42,23 @@ def prompt(params):
         raise ValueError("Invalid stream_options")
     effort = params["reasoning_effort"]
     effort = "off" if effort == "none" else effort
-    parts = [f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"]
-    for msg in params["messages"]:
-        role = msg.get("role")
-        if role == "developer":
-            role = "system"
-        content = msg.get("content")
-        if isinstance(content, list):
-            content = "".join(item["text"] for item in content)
-        if role not in ("assistant", "system", "user") or not isinstance(content, str) or msg.get("tool_calls"):
-            raise ValueError("Native backend expects system, user or assistant text")
+    parts = [f"<|im_start|>system\nReasoning effort is set to {effort}.{tools.instructions()}<|im_end|>\n"]
+    for role, content in history(params["messages"]):
         if "<|im_start|>" in content or "<|im_end|>" in content:
             raise ValueError("Reserved chat delimiters in message")
-        if role == "assistant":
-            content = "<think></think>" + content.strip()
         parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
     parts.append("<|im_start|>assistant\n<think>")
     if effort == "off":
         parts.append("</think>")
+    parts.append(tools.prefix)
     encoded = "".join(parts).encode()
     if len(encoded) > 16 * 1024**2:
         raise ValueError("Prompt too large")
     return encoded
 
 
-def encode(params, context):
-    text = prompt(params)
+def encode(params, context, tools=None):
+    text = prompt(params, tools)
     temperature = params.get("temperature", 0)
     top_p = params.get("top_p", 1)
     seed = params.get("seed", secrets.randbits(32))
@@ -143,10 +140,12 @@ class Worker:
         user = params.get("user")
         if user is not None and not isinstance(user, str):
             raise ValueError("Expected a string user identifier")
-        payload = encode(params, self.context)
         self.busy = True
         pending = False
         try:
+            await gsq_search.prepare(params)
+            tools = Tools(params)
+            payload = encode(params, self.context, tools)
             if self.backend == "gsq-fast" and user != self.last_user:
                 # Keep an optional OpenAI user identifier out of the worker
                 # protocol. Clear the single prefix before switching users.
@@ -166,7 +165,7 @@ class Worker:
             cached = int(fields[2]) if len(fields) == 3 else 0
             if not 0 <= cached < n_prompt < self.context:
                 raise ConnectionError("Invalid native prefix length")
-            result = await self.respond(request, params, n_prompt, cached)
+            result = await self.respond(request, params, n_prompt, cached, tools)
             pending = False
             return result
         finally:
@@ -176,7 +175,8 @@ class Worker:
             finally:
                 self.busy = False
 
-    async def respond(self, request, params, n_prompt, cached):
+    async def respond(self, request, params, n_prompt, cached, tools):
+        output = ToolOutput(tools)
         stream = params.get("stream", False)
         base = dict(id="chatcmpl-" + secrets.token_hex(12), created=int(time.time()), model="serina",
                     object="chat.completion.chunk" if stream else "chat.completion")
@@ -192,7 +192,9 @@ class Worker:
         async def write(data):
             await response.write(b"data: " + json.dumps(data).encode() + b"\n\n")
 
-        async def append(text):
+        async def append(text, final=False):
+            if not reasoning and not final:
+                text = output.feed(text)
             if text:
                 key = "reasoning_content" if reasoning else "content"
                 if stream:
@@ -229,6 +231,26 @@ class Worker:
             else:
                 await append(codec.decode(piece))
         await append(codec.decode(b"", final=True))
+        try:
+            tail, calls = output.finish(reason)
+        except (ValueError, RecursionError):
+            error = dict(code="invalid_tool_call", message="Model produced an invalid or missing tool call")
+            if not stream:
+                return web.json_response({"error": error}, status=502)
+            await write({"error": error})
+            await response.write(b"data: [DONE]\n\n")
+            await response.write_eof()
+            return response
+        await append(tail, final=True)
+        if not reasoning and reason == "stop" and "_sources" in params:
+            await append(params["_sources"], final=True)
+        if calls:
+            reason = "tool_calls"
+            if stream:
+                for index, call in enumerate(calls):
+                    await chunk({"tool_calls": [dict(call, index=index)]})
+            else:
+                msg["tool_calls"] = calls
         usage = dict(prompt_tokens=n_prompt, completion_tokens=count, total_tokens=n_prompt+count,
                      prompt_tokens_details={"cached_tokens": cached})
         if stream:
@@ -238,7 +260,7 @@ class Worker:
             await response.write(b"data: [DONE]\n\n")
             await response.write_eof()
             return response
-        msg["content"] = "".join(parts["content"])
+        msg["content"] = "".join(parts["content"]) or (None if calls else "")
         if parts["reasoning_content"]:
             msg["reasoning_content"] = "".join(parts["reasoning_content"])
         choice = dict(index=0, message=msg, finish_reason=reason)

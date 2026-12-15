@@ -15,6 +15,7 @@ from aiohttp import web
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serve import loopback, private_address, report_ready
 import gsq_native
+import gsq_search
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".local/llama-b13304"
@@ -229,13 +230,15 @@ def gateway(client, key, native=None):
                     "Access-Control-Allow-Origin": ORIGIN,
                     "Vary": "Origin",
                     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                    "Access-Control-Allow-Headers": "authorization, content-type",
+                    "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version",
                 }
             )
 
     @web.middleware
     async def access(request, handler):
-        if request.method == "OPTIONS" and request.path in (CHAT, MODELS):
+        if request.path == "/mcp" and request.headers.get("Origin", ORIGIN) != ORIGIN:
+            raise web.HTTPForbidden()
+        if request.method == "OPTIONS" and request.path in (CHAT, MODELS, "/mcp"):
             return web.Response(status=204 if request.headers.get("Origin") == ORIGIN else 403)
         raw = request.headers.get("Authorization", "").encode()
         if not hmac.compare_digest(raw, b"Bearer " + key):
@@ -258,9 +261,14 @@ def gateway(client, key, native=None):
 
     async def chat(request):
         try:
-            params = normalize(await request.json())
+            data = await request.json()
+            params = normalize(data)
             if native:
+                if data.get("web_search_options") is not None:
+                    params["web_search_options"] = data["web_search_options"]
                 return await native.chat(request, params)
+        except gsq_search.Unavailable as exc:
+            return web.json_response({"error": {"code": "search_unavailable", "message": str(exc)}}, status=502)
         except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
             return web.json_response(
                 {"error": {"code": "invalid_request", "message": str(exc)[:180]}}, status=400
@@ -291,6 +299,7 @@ def gateway(client, key, native=None):
     app.on_response_prepare.append(prepare)
     app.router.add_get(MODELS, models)
     app.router.add_post(CHAT, chat)
+    app.router.add_post("/mcp", gsq_search.mcp)
     return app
 
 

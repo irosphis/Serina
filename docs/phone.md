@@ -32,6 +32,22 @@ GSQ 3.25 启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用�
 
 参见 [DSH Go 的模型与渠道指南](https://github.com/ccch1mneyyy/dsh-Go/blob/main/docs/guide/zh/02-models.md)。地址填到 `/v1` 即可。手机中的 `127.0.0.1` 指向手机自己。服务提供 `GET /v1/models` 和 `POST /v1/chat/completions`，支持普通 JSON、多轮消息和 SSE。请选择 OpenAI 兼容协议，不使用 Responses 接口。
 
+## GSQ 原生工具和搜索
+
+使用 `gsq-fast` 或 `gsq-arc` 时，原有的模型配置可以继续用。直接发送 `联网搜索：Intel Arc A770 16GB 官方规格` 或 `/search Intel Arc A770 16GB` 即可让 Serina 搜索并在回答后附上来源链接，无需添加插件。请勿在搜索词中放入密钥或私人信息。搜索词会交给 Yahoo，失败时尝试 Yandex。
+
+客户端已有工具时，开启模型的工具调用功能即可。客户端负责执行获准的工具并回传结果。如果还要让模型自行选择何时用 Serina 搜索，可以在支持 MCP 的客户端新增一个服务器。[DSH Go 新版](https://github.com/ccch1mneyyy/dsh-Go/releases)的入口在「插件 → 连接器与 MCP」。
+
+| MCP 字段 | 值 |
+| --- | --- |
+| 名称 | Serina 搜索 |
+| 传输 | Streamable HTTP |
+| URL | `http://SERVER_TAILSCALE_IP:8787/mcp` |
+| 鉴权 | 选 Bearer 时填原 API 密钥。若只有自定义请求头，填 `Authorization`，值为 `Bearer <原密钥>` |
+| 工具 | `web_search` |
+
+MCP 地址单独填写，聊天地址仍以 `/v1` 结尾。授权模型自动使用搜索时，请留意它生成的关键词可能包含对话中的信息。详见[工具与搜索接口](gsq325.md#工具与搜索接口)。
+
 ## Chatbox 网页版
 
 服务允许浏览器来源 `https://web.chatboxai.app` 跨域读取响应，仍要求 Bearer 密钥。只在信任该网站时将密钥填进去。

@@ -73,6 +73,30 @@ if model.get("backend") == "gsq-fast":
 print("未指定输出上限与按整窗请求的多轮追问通过", flush=True)
 
 
+def check_tools():
+    # Exercise the real tokenizer and worker pipe without contacting an outside service.
+    fn = dict(name="lookup_code", description="查询指定商品编号对应的库存代码。",
+              parameters=dict(type="object", properties={"id": dict(type="string", description="商品编号")},
+                              required=["id"], additionalProperties=False))
+    tools = [dict(type="function", function=fn)]
+    messages = [dict(role="user", content="请调用 lookup_code 函数查询商品 KJ-7826 的库存代码，"
+                                         "禁止猜测。得到查询结果后，仅回答库存代码。")]
+    first = json.load(chat(messages, tools=tools, tool_choice="auto", parallel_tool_calls=False,
+                           max_tokens=128))["choices"][0]
+    assert first["finish_reason"] == "tool_calls", first
+    call, = first["message"]["tool_calls"]
+    assert call["function"]["name"] == fn["name"] and call["id"], call
+    assert json.loads(call["function"]["arguments"]) == {"id": "KJ-7826"}, call
+    messages.extend([first["message"], dict(role="tool", tool_call_id=call["id"], content='{"stock_code":"T-1378"}')])
+    last = json.load(chat(messages, tools=tools, max_tokens=64))["choices"][0]
+    assert last["finish_reason"] == "stop" and "T-1378" in last["message"]["content"], last
+    print("函数选择、参数和工具结果回传通过", flush=True)
+
+
+if model.get("backend") in ("gsq-fast", "gsq-arc"):
+    check_tools()
+
+
 def stream(prompt, limit):
     t0 = time.monotonic()
     response = chat([{"role": "user", "content": prompt}], stream=True,
