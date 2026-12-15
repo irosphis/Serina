@@ -164,17 +164,55 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             msg = data["choices"][0]["message"]
             self.assertEqual((msg["reasoning_content"], msg["content"]), ("a", "好"))
             self.assertEqual(data["usage"]["total_tokens"], 14)
-            child.stdout.feed_data(b"prompt 12\nprefill\ntoken 3432\ndone 1 length\n")
+            self.assertEqual(data["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+            child.stdout.feed_data(b"prompt 12 8\nprefill\ntoken 3432\ndone 1 length\n")
             r = await client.post(api.CHAT, json=dict(MESSAGE, stream=True,
                                   stream_options={"include_usage": True}), headers=AUTH)
             events = [line[6:] for line in (await r.read()).splitlines() if line.startswith(b"data: ")]
             self.assertEqual(events[-1], b"[DONE]")
             self.assertEqual(json.loads(events[-2])["usage"]["completion_tokens"], 1)
+            self.assertEqual(json.loads(events[-2])["usage"]["prompt_tokens_details"], {"cached_tokens": 8})
+            self.assertEqual(json.loads(events[-2])["usage"]["total_tokens"], 13)
             self.assertEqual(json.loads(events[-3])["choices"][0]["finish_reason"], "length")
             self.assertEqual(json.loads(events[1])["choices"][0]["delta"]["content"], "42")
             child.stdout.feed_data(b"token 61\ndone 1 stop\nreset\n")
             await worker.reset()
             child.stdin.write.assert_called_with(b"reset\n")
+
+    async def test_native_prefix_scope(self):
+        child = Mock()
+        child.stdin.drain = AsyncMock()
+        child.stdout = asyncio.StreamReader()
+        worker = api.gsq_native.Worker(child, api.CONTEXT, resident=True)
+        async with TestClient(TestServer(api.gateway(None, b"demo", worker))) as client:
+            result = await client.post(api.CHAT, json=dict(MESSAGE, user=17), headers=AUTH)
+            self.assertEqual(result.status, 400)
+            child.stdin.write.assert_not_called()
+            cases = [(None, 0, False), ("alice", 0, True), ("alice", 8, False),
+                     ("bob", 0, True), (None, 0, True)]
+            for user, hit, reset in cases:
+                child.stdin.write.reset_mock()
+                if reset:
+                    child.stdout.feed_data(b"reset\n")
+                child.stdout.feed_data(f"prompt 12 {hit}\ntoken 3432\ndone 1 stop\n".encode())
+                result = await client.post(api.CHAT, json=dict(MESSAGE, user=user), headers=AUTH)
+                self.assertEqual((await result.json())["usage"]["prompt_tokens_details"]["cached_tokens"], hit)
+                frames = [c.args[0] for c in child.stdin.write.call_args_list]
+                self.assertEqual(frames[:-1], [b"reset\n"] if reset else [])
+                self.assertNotIn(b"alice", frames[-1])
+                self.assertNotIn(b"bob", frames[-1])
+
+    async def test_native_invalid_prefix(self):
+        child = Mock()
+        child.stdin.drain = AsyncMock()
+        child.stdout = asyncio.StreamReader()
+        worker = api.gsq_native.Worker(child, api.CONTEXT, resident=True)
+        for count in (-1, 12, 13):
+            child.stdout.feed_data(f"prompt 12 {count}\nreset\n".encode())
+            with self.assertRaisesRegex(ConnectionError, "prefix length"):
+                await worker.chat(None, api.normalize(MESSAGE))
+            child.stdin.write.assert_called_with(b"reset\n")
+            self.assertFalse(worker.busy)
 
     def test_native_template(self):
         params = api.normalize(dict(MESSAGE, messages=[

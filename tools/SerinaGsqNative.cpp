@@ -93,6 +93,41 @@ void compare(const Checkpoints& expected, const Checkpoints& actual) {
     if (!passed) throw std::runtime_error("Resident decoder checkpoint mismatch");
 }
 
+void check_prefix_reuse(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+    auto first = chat(tokenizer, "请记住编号 KJ-7826。", true);
+    const auto suffix = tokenizer.encode("</think>已记住。<|im_end|>\n<|im_start|>user\n编号是什么？<|im_end|>\n");
+    auto follow = first;
+    follow.insert(follow.end(), suffix.begin(), suffix.end());
+    auto edited = follow;
+    edited[0] = edited[1];
+    auto run = [&](const std::vector<int>& ids, size_t expected) {
+        size_t pos = decoder.BeginPrompt(ids);
+        if (pos != expected) throw std::runtime_error("Unexpected GSQ prefix length");
+        while (pos + 1 < ids.size())
+            pos += decoder.Prefill(ids.data() + pos, ids.size() - pos - 1);
+        ArcDecoder::Logits scores;
+        decoder.Step(ids.back(), &scores);
+        return scores;
+    };
+    decoder.Reset();
+    const auto reference = run(follow, 0);
+    const auto changed = run(edited, 0);
+    const auto initial = run(first, 0);
+    // Overwrite the raw key ring and recurrence with a different answer.
+    for (int i = 0; i < 9; ++i) decoder.Step(first.front(), nullptr);
+    const auto anchor = (first.size() - 1) / 4 * 4;
+    if (run(follow, anchor) != reference || run(edited, 0) != changed)
+        throw std::runtime_error("GSQ restored prompt changed logits");
+    if (run(first, 0) != initial || run(first, anchor) != initial)
+        throw std::runtime_error("GSQ repeated prompt changed logits");
+    decoder.Step(suffix[0], nullptr);
+    if (run(follow, first.size() + 1) != reference)
+        throw std::runtime_error("GSQ extended prompt changed logits");
+    decoder.Reset();
+    if (run(follow, 0) != reference) throw std::runtime_error("GSQ prefix survived reset");
+    std::cerr << "Prefix exact for edits, repeats, rollback, continuation and reset\n";
+}
+
 struct Sampling {
     double temperature = 0, topP = 1;
     size_t budget = 0;
@@ -157,13 +192,15 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
                      Sampling* sampling = nullptr) {
     if (ids.empty() || ids.size() >= decoder.Capacity()) throw std::runtime_error("Invalid GSQ prompt length");
     limit = std::min(limit,decoder.Capacity()-ids.size());
-    decoder.Reset();
+    const size_t cached = sampling ? decoder.BeginPrompt(ids) : 0;
+    if (sampling) std::cout << "prompt " << ids.size() << " " << cached << std::endl;
+    else decoder.Reset();
     auto before = decoder.CacheStats();
     ArcDecoder::Logits logits;
     auto start = Clock::now();
     const bool greedy = !verify && (!sampling || !sampling->temperature);
     int winner = -1;
-    for (size_t i = 0; i + 1 < ids.size();) {
+    for (size_t i = cached; i + 1 < ids.size();) {
         if (sampling && cancelled()) return {};
         i += decoder.Prefill(ids.data() + i, ids.size() - 1 - i);
         if (sampling && i % 64 == 0) std::cout << "prefill" << std::endl;
@@ -222,7 +259,7 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     const auto after = decoder.CacheStats();
     const auto misses = after.misses-before.misses;
     const auto hits = after.hits-before.hits;
-    std::cerr << "prompt=" << ids.size() << " ttft_s=" << promptTime << " output=" << generated
+    std::cerr << "prompt=" << ids.size() << " cached=" << cached << " ttft_s=" << promptTime << " output=" << generated
               << " decode_tps=" << (generated == 0 ? 0 : (generated - size_t(generated == limit))/decodeTime)
               << " accepted=" << accepted << "/" << proposals
               << " expert_hit_pct=" << 100.0*hits/(hits+misses)
@@ -233,7 +270,7 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
 
 // Private stdin protocol: one ASCII header, followed by exactly N UTF-8 bytes.
 // Token frames carry hex so newlines and partial UTF-8 survive pipe transport.
-void worker(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+void worker(ArcDecoder& decoder, const Tokenizer& tokenizer, bool resident) {
     std::setvbuf(stdin,nullptr,_IONBF,0);
     std::cout << "ready " << decoder.Capacity() << std::endl;
     std::string header;
@@ -259,9 +296,10 @@ void worker(ArcDecoder& decoder, const Tokenizer& tokenizer) {
             std::cout << "length" << std::endl;
             continue;
         }
-        std::cout << "prompt " << ids.size() << std::endl;
         generate(decoder,tokenizer,ids,limit,false,nullptr,&s);
-        decoder.Reset();
+        // The 192-slot backend cannot resume a request. Release its host KV
+        // pages immediately instead of retaining them until the next chat.
+        if (!resident) decoder.Reset();
     }
 }
 } // namespace
@@ -328,7 +366,7 @@ int main(int argc, char** argv) try {
     ArcDecoder::Logits warm;
     decoder.Step(tokenizer.im_start_id(), &warm);
     std::cerr << "Warmup complete\n";
-    if (serve) worker(decoder,tokenizer);
+    if (serve) worker(decoder,tokenizer,opts.resident);
     else if (selfTest) {
         if (opts.resident) {
             const auto scalar = checkpoints(decoder, tokenizer);
@@ -336,6 +374,7 @@ int main(int argc, char** argv) try {
             if (scalar != checkpoints(decoder, tokenizer, true))
                 throw std::runtime_error("Four-row prefill changed resident logits");
             std::cerr << "Prefill exact at " << scalar.size() << " checkpoints\n";
+            check_prefix_reuse(decoder, tokenizer);
         }
         const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);
         const auto city = generate(decoder,tokenizer,chat(tokenizer,"法国的首都是哪里？只回答城市名。",false),16);

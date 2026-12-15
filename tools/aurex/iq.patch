@@ -57,7 +57,7 @@ index 0000000000000000000000000000000000000000..58f4028fdcd772c048b1d12703a82ec7
 +} // namespace aurex
 diff --git a/include/aurex/ops_gsq.hpp b/include/aurex/ops_gsq.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d227a3482d1b91e2d14664c6e937ea3dc820ef61
+index 0000000000000000000000000000000000000000..468708222238e09af53c341e834eab6dff317530
 --- /dev/null
 +++ b/include/aurex/ops_gsq.hpp
 @@ -0,0 +1,64 @@
@@ -68,7 +68,7 @@ index 0000000000000000000000000000000000000000..d227a3482d1b91e2d14664c6e937ea3d
 +
 +// Single-sequence, four-stream Qwen4-35B geometry. All pointers passed to
 +// append functions reference fixed device allocations owned by the caller.
-+constexpr int DenseRows = 2051, Capacity = 32768;
++constexpr int DenseRows = 2051, Capacity = 65536;
 +struct Input {
 +    int position;
 +    float embedding[2048], ngram[2048], cosine[32], sine[32], poolCosine[32], poolSine[32];
@@ -1435,10 +1435,10 @@ index 0000000000000000000000000000000000000000..364145a1842c1f913bd11f4ec72871bb
 +} // namespace aurex
 diff --git a/tests/test_iq_xmx.cpp b/tests/test_iq_xmx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b497c11af0bf5574c16ea464976879079fdcd2f4
+index 0000000000000000000000000000000000000000..28a88114c215fa9eed8e0cff44c5057ebc319e6c
 --- /dev/null
 +++ b/tests/test_iq_xmx.cpp
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,254 @@
 +#include "aurex/ops_iq.hpp"
 +#include "aurex/ops_gguf.hpp"
 +#include "aurex/ops_gsq.hpp"
@@ -1626,7 +1626,7 @@ index 0000000000000000000000000000000000000000..b497c11af0bf5574c16ea46497687907
 +    gsq::List graph{ctx, list, s.get(), in.get(), batch};
 +    graph.attention(norm.get(), norm.get(), norm.get(), norm.get(), kv.get());
 +    ze_check(zeCommandListClose(list), "GSQ attention close");
-+    for (int start : {0, 2048, gsq::Capacity - batch}) {
++    for (int start : {0, 2048, 32768 - batch, 32768, gsq::Capacity - batch}) {
 +        std::memset(kv.get(), 0, sizeof(gsq::KV));
 +        std::memset(s.get(), 0, batch * sizeof(gsq::Scratch));
 +        for (int i = 0; i < batch; ++i) {
@@ -1648,6 +1648,17 @@ index 0000000000000000000000000000000000000000..b497c11af0bf5574c16ea46497687907
 +                    if (s[i].selected[j] != j) throw std::runtime_error("GSQ index tie order mismatch");
 +        }
 +    }
++    // A winning pool in the upper half must displace the last tied pool.
++    // The group under construction is still invisible to the first queries.
++    constexpr int winner = gsq::Capacity / 4 - 2;
++    kv[0].index[winner].scale = 1.f;
++    kv[0].index[winner].code[64] = 1;
++    for (int i = 0; i < batch; ++i)
++        s[i].iq[64] = 1.f;
++    ctx.execute_command_list(list, true);
++    for (int i = 0; i < batch; ++i)
++        if (s[i].selected[510] != 510 || s[i].selected[511] != winner)
++            throw std::runtime_error("GSQ index missed a high-scoring pool beyond 32K");
 +    ze_check(zeCommandListDestroy(list), "GSQ attention destroy");
 +}
 +} // namespace

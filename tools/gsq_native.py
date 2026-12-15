@@ -82,6 +82,7 @@ class Worker:
         self.child = process
         self.context = context
         self.busy = False
+        self.last_user = None
 
     @classmethod
     async def start(cls, context, resident=False):
@@ -128,35 +129,54 @@ class Worker:
         while await self.read() != "reset":
             pass
 
+    async def clear_prefix(self):
+        try:
+            await asyncio.wait_for(self.reset(), 10)
+        except BaseException:
+            # A lost reset acknowledgement leaves the pipe out of sync.
+            self.child.stdin.close()
+            raise
+
     async def chat(self, request, params):
         if self.busy:
             return web.json_response({"error": {"code": "busy", "message": "Decoder busy"}}, status=429)
+        user = params.get("user")
+        if user is not None and not isinstance(user, str):
+            raise ValueError("Expected a string user identifier")
         payload = encode(params, self.context)
         self.busy = True
-        complete = False
+        pending = False
         try:
+            if self.backend == "gsq-fast" and user != self.last_user:
+                # Keep an optional OpenAI user identifier out of the worker
+                # protocol. Clear the single prefix before switching users.
+                await self.clear_prefix()
+                self.last_user = user
             self.child.stdin.write(payload)
+            pending = True
             await self.child.stdin.drain()
             header = await self.read()
             if header == "length":
-                complete = True
+                pending = False
                 raise ValueError("Prompt exceeds native context")
-            if not header.startswith("prompt "):
+            fields = header.split()
+            if len(fields) not in (2, 3) or fields[0] != "prompt":
                 raise ConnectionError("Native protocol error")
-            result = await self.respond(request, params, int(header.split()[1]))
-            complete = True
+            n_prompt = int(fields[1])
+            cached = int(fields[2]) if len(fields) == 3 else 0
+            if not 0 <= cached < n_prompt < self.context:
+                raise ConnectionError("Invalid native prefix length")
+            result = await self.respond(request, params, n_prompt, cached)
+            pending = False
             return result
         finally:
             try:
-                if not complete:
-                    await asyncio.wait_for(self.reset(), 10)
-            except BaseException:
-                self.child.stdin.close()
-                raise
+                if pending:
+                    await self.clear_prefix()
             finally:
                 self.busy = False
 
-    async def respond(self, request, params, n_prompt):
+    async def respond(self, request, params, n_prompt, cached):
         stream = params.get("stream", False)
         base = dict(id="chatcmpl-" + secrets.token_hex(12), created=int(time.time()), model="serina",
                     object="chat.completion.chunk" if stream else "chat.completion")
@@ -209,7 +229,8 @@ class Worker:
             else:
                 await append(codec.decode(piece))
         await append(codec.decode(b"", final=True))
-        usage = dict(prompt_tokens=n_prompt, completion_tokens=count, total_tokens=n_prompt+count)
+        usage = dict(prompt_tokens=n_prompt, completion_tokens=count, total_tokens=n_prompt+count,
+                     prompt_tokens_details={"cached_tokens": cached})
         if stream:
             await chunk({}, reason)
             if params.get("stream_options", {}).get("include_usage"):

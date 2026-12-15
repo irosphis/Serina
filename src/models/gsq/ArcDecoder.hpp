@@ -22,6 +22,9 @@ public:
     ~ArcDecoder();
     void Reset();
     size_t Position() const;
+    // Start a serialized request. Return only a verified, already-consumed
+    // prefix, leaving at least the final input token for fresh logits.
+    size_t BeginPrompt(const std::vector<int>& ids);
     size_t Capacity() const;
     size_t KvBytes() const;
     ArcMoeLayer::Stats CacheStats() const;

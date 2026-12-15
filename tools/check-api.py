@@ -58,11 +58,18 @@ def chat(messages, **options):
     return expect(request("/v1/chat/completions", dict(model="serina", messages=messages, temperature=0, **options)), 200)
 
 turns = [{"role": "user", "content": "展会原在南厅，改到了北厅。只回复新地点，不加标点。"}]
-reply = json.load(chat(turns, stream=False))["choices"][0]["message"]
+first_turn = json.load(chat(turns, stream=False))
+reply = first_turn["choices"][0]["message"]
 assert reply["content"].strip(" 。\n") == "北厅", reply
 turns.extend([{"role": "assistant", "content": reply["content"]}, {"role": "user", "content": "原定在哪？只回复地点。"}])
-reply = json.load(chat(turns, max_completion_tokens=context))["choices"][0]["message"]
+follow_up = json.load(chat(turns, max_completion_tokens=context))
+reply = follow_up["choices"][0]["message"]
 assert reply["content"].strip(" 。\n") == "南厅", reply
+if model.get("backend") == "gsq-fast":
+    usage = follow_up["usage"]
+    cached = usage["prompt_tokens_details"]["cached_tokens"]
+    assert first_turn["usage"]["prompt_tokens"] - 4 <= cached < usage["prompt_tokens"], usage
+    print(f"追问复用 {cached}/{usage['prompt_tokens']} 个输入词元", flush=True)
 print("未指定输出上限与按整窗请求的多轮追问通过", flush=True)
 
 

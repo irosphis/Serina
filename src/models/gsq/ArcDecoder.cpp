@@ -328,18 +328,25 @@ struct Draft {
 namespace ag = aurex::gsq;
 using Layers = std::array<std::unique_ptr<Layer>, Model::Layers>;
 struct Resident {
+    // Only these device values are overwritten by the next token. KV and
+    // pooled index rows remain immutable below a completed pool boundary.
+    struct RecurrentState {
+        std::array<ag::History, 30> layers;
+        float ple[9 * 8192];
+    };
     aurex::Context& ctx;
     aurex::DeviceArena arena;
-    aurex::PinnedHostBuffer input, output, stage;
+    aurex::PinnedHostBuffer input, output, stage, saved;
     ag::Scratch* s;
     ag::Input* in;
-    std::array<ag::History*, 30> states{};
+    RecurrentState* state;
     std::array<ag::KV*, 10> caches{};
-    float* pleHistory;
     float* logits;
     static constexpr size_t Batch = 4;
     Commands body, prefill, head, greedy;
     size_t steps = 0;
+    std::vector<int> sequence;
+    size_t checkpoint = 0, saveAt = 0;
 
     template <class T> T* alloc(size_t n = 1) { return static_cast<T*>(arena.allocate(n * sizeof(T))); }
 
@@ -370,7 +377,7 @@ struct Resident {
                 ple.key.Append(l, in->ngram, s->keys);
                 ple.value.Append(l, in->ngram, s->values);
                 l.ple(upload(ple.keyNorm), upload(ple.queryNorm), upload(ple.convNorm), upload(ple.conv.weights),
-                      pleHistory);
+                      state->ple);
             }
             MixerGraph(l, layer.attentionMix);
             if (layer.full) {
@@ -387,8 +394,7 @@ struct Resident {
                 auto& d = *layer.recurrent;
                 d.qkvz.Append(l, s->x, s->projection);
                 d.betaAlpha.Append(l, s->x, s->ba);
-                auto* state = states.at(r++);
-                l.delta(upload(d.conv.weights), upload(d.a), upload(d.dt), upload(d.gamma), state);
+                l.delta(upload(d.conv.weights), upload(d.a), upload(d.dt), upload(d.gamma), &state->layers.at(r++));
                 d.output.Append(l, s->intermediate, s->result);
             }
             l.add();
@@ -400,12 +406,12 @@ struct Resident {
     }
 
     Resident(aurex::Context& context, Layers& layers, Ple& ple, Mixer& mixer, ArcLinear& lm)
-        : ctx(context), arena(ctx, 424 << 20), input(ctx, Batch * sizeof(ag::Input)),
-          output(ctx, ArcDecoder::Vocab * sizeof(float)), stage(ctx, sizeof(ag::KV)), s(alloc<ag::Scratch>(Batch)),
-          in(alloc<ag::Input>(Batch)), pleHistory(alloc<float>(9 * 8192)), logits(alloc<float>(ArcDecoder::Vocab)),
+        : ctx(context), arena(ctx, (89u << 20) + 10 * sizeof(ag::KV)), input(ctx, Batch * sizeof(ag::Input)),
+          output(ctx, ArcDecoder::Vocab * sizeof(float)), stage(ctx, sizeof(ag::KV)), saved(ctx, sizeof(RecurrentState)),
+          s(alloc<ag::Scratch>(Batch)), in(alloc<ag::Input>(Batch)), state(alloc<RecurrentState>()),
+          logits(alloc<float>(ArcDecoder::Vocab)),
           body(ctx), prefill(ctx), head(ctx), greedy(ctx) {
         for (auto& layer : layers) layer->moe.LoadResident();
-        for (auto& state : states) state = alloc<ag::History>();
         for (auto& cache : caches) cache = alloc<ag::KV>();
         Record(body, 1, layers, ple);
         Record(prefill, Batch, layers, ple);
@@ -425,10 +431,23 @@ struct Resident {
     }
 
     void Reset() {
+        sequence.clear();
+        saveAt = checkpoint = 0;
         std::memset(stage.data(), 0, sizeof(ag::History));
-        for (auto* h : states) ctx.copy_sync(h, stage.data(), sizeof(*h));
-        ctx.copy_sync(pleHistory, stage.data(), 9 * sizeof(Wide));
+        for (auto& h : state->layers) ctx.copy_sync(&h, stage.data(), sizeof(h));
+        ctx.copy_sync(state->ple, stage.data(), sizeof(state->ple));
         // Rows are rewritten in causal order. No KV clear is needed.
+    }
+
+    void Remember(const int* ids, size_t count) {
+        if (!saveAt) return;
+        sequence.insert(sequence.end(), ids, ids + count);
+        if (sequence.size() == saveAt) {
+            // Run has drained the command list. Save in one host transfer,
+            // without duplicating the KV cache or allocating during decode.
+            ctx.copy_sync(saved.data(), state, sizeof(*state));
+            checkpoint = saveAt;
+        }
     }
 
     void Stage(size_t row, size_t pos, const Vec& embed, const Vec& ngram) {
@@ -471,7 +490,7 @@ struct Resident {
     // values exactly, including both the pooled keys and their rotary phase.
     void Export(Layers& layers, Ple& ple) {
         size_t r = 0, a = 0;
-        ctx.copy_sync(stage.data(), pleHistory, sizeof(ple.conv.history));
+        ctx.copy_sync(stage.data(), state->ple, sizeof(ple.conv.history));
         std::memcpy(ple.conv.history.data(), stage.data(), sizeof(ple.conv.history));
         for (auto& layer : layers) {
             if (layer->full) {
@@ -486,7 +505,7 @@ struct Resident {
                 }
             } else {
                 auto& d = *layer->recurrent;
-                ctx.copy_sync(stage.data(), states.at(r++), sizeof(ag::History));
+                ctx.copy_sync(stage.data(), &state->layers.at(r++), sizeof(ag::History));
                 auto* h = stage.as<ag::History>();
                 std::memcpy(d.state.data(), h->state, sizeof(h->state));
                 std::memcpy(d.conv.history.data(), h->conv, sizeof(h->conv));
@@ -525,6 +544,7 @@ struct ArcDecoder::Impl {
             if (opts.slots != Model::Experts || opts.mtp)
                 throw std::invalid_argument("Resident mode requires 256 slots and no MTP");
             resident = std::make_unique<Resident>(ctx, layers, ple, head, lm);
+            resident->sequence.reserve(opts.context);
         }
         if (opts.mtp) draft = std::make_unique<Draft>(ws,ms,m,opts);
     }
@@ -585,6 +605,7 @@ struct ArcDecoder::Impl {
             ++pos;
         }
         resident->Run(true, nullptr, nullptr);
+        resident->Remember(ids, batch);
         valid = true;
         return batch;
     }
@@ -604,6 +625,7 @@ struct ArcDecoder::Impl {
         if (resident && pos < ag::Capacity) {
             resident->Stage(0, pos, embedding, ngram);
             resident->Run(false, logits, winner);
+            resident->Remember(&token, 1);
             ++pos;
             valid = true;
             return;
@@ -619,6 +641,7 @@ struct ArcDecoder::Impl {
             lm.Apply(mixed.x.data(),logits->data());
             validate(*logits);
         }
+        if (resident) resident->Remember(&token, 1);
         ++pos;
         valid = true;
     }
@@ -658,6 +681,39 @@ ArcDecoder::ArcDecoder(aurex::Context& ctx, const Model& m, Options opts)
     : impl(std::make_unique<Impl>(ctx,m,opts)) {}
 ArcDecoder::~ArcDecoder() = default;
 size_t ArcDecoder::Position() const { return impl->pos; }
+size_t ArcDecoder::BeginPrompt(const std::vector<int>& ids) {
+    if (ids.empty() || ids.size() >= Capacity()) throw std::length_error("Invalid GSQ prompt length");
+    if (!impl->resident) {
+        Reset();
+        return 0;
+    }
+    auto& r = *impl->resident;
+    // Only tokens actually consumed by Step/Prefill are recorded. In
+    // particular the final emitted token at a length limit is not yet KV.
+    const size_t shared = std::mismatch(r.sequence.begin(), r.sequence.end(),
+                                        ids.begin(), ids.end() - 1).first - r.sequence.begin();
+    const bool live = shared && shared == impl->pos;
+    const bool restorable = r.checkpoint && shared >= r.checkpoint;
+    if (!impl->valid || (!live && !restorable)) {
+        Reset();
+    } else if (!live) {
+        impl->valid = false;
+        // Once the sequence has spilled to the host, the original device
+        // prefix stays intact. The next export must start with empty pages.
+        if (impl->pos > ag::Capacity)
+            for (auto& layer : impl->layers) if (layer->full) layer->full->cache.Reset();
+        r.ctx.copy_sync(r.state, r.saved.data(), sizeof(*r.state));
+        r.sequence.resize(r.checkpoint);
+        impl->pos = r.sequence.size();
+        std::copy_n(r.sequence.end() - impl->history.size(), impl->history.size(), impl->history.begin());
+        impl->valid = true;
+    }
+    // Capture before the response. Completed pools need no raw key ring
+    // restore because the next group overwrites all four slots before use.
+    const size_t limit = std::min<size_t>(ids.size() - 1, ag::Capacity);
+    r.saveAt = limit - limit % Resident::Batch;
+    return impl->pos;
+}
 size_t ArcDecoder::Capacity() const { return impl->options.context; }
 void ArcDecoder::Step(int token, Logits* logits) { impl->Step(token,logits); }
 size_t ArcDecoder::Prefill(const int* tokens, size_t count) { return impl->Prefill(tokens, count); }
