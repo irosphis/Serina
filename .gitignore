@@ -1,4 +1,4 @@
-﻿llama.cpp/
+llama.cpp/
 oneDNN/
 vllm/
 vllm-omni/
@@ -9,9 +9,9 @@ qwen-asr/
 build/
 build*/
 bitsandbytes/
-/models/
 *.txt
 !VERSION.txt
+!CMakeLists.txt
 *.png
 !assets/*.png
 tmp/
@@ -50,3 +50,16 @@ test_think3.py
 
 # local worktrees
 .worktrees/
+
+# Local Serina data (only the pinned manifests are tracked under models)
+/models/*
+!/models/*.sizes
+!/models/*.sha256
+/.local/
+/uploads/
+*.safetensors
+*.gguf
+*.part
+*.key
+.env
+.env.*

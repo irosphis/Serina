@@ -465,6 +465,7 @@ public:
         plannedModalities.yolo = !this->options.yoloModelDirectory.empty();
         chat.modelId = this->options.modelId;
         chat.maxContextTokens = this->options.contextTokens;
+        chat.fitOutputToContext = aila::env::read_int_raw("SERINA_FIT_OUTPUT", 0) != 0;
         chat.maxPromptTokens = chat.maxContextTokens;
         chat.prefillChunkSize = std::min(this->options.prefillChunkSize, chat.maxPromptTokens);
         chat.maxBodyBytes = EffectiveMaxBodyBytes(this->options.maxBodyBytes, chat.maxContextTokens);
@@ -3553,7 +3554,8 @@ int RunHttpServer(const ServerOptions& options,
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
         if (!service->options.apiKey.empty()) {
-            const bool isPublicPath = (path == "/health") || allowWebUiAsset;
+            // The API-only endpoint reports local paths and device information.
+            const bool isPublicPath = (path == "/health" && service->options.enableWebUi) || allowWebUiAsset;
             if (!isPublicPath) {
                 const std::string authHeader = request->getHeader("authorization");
                 if (!IsAuthorizedBearerHeader(authHeader, service->options.apiKey)) {
@@ -4022,6 +4024,10 @@ int RunHttpServer(const ServerOptions& options,
         }
     });
     app.addListener(options.host, options.port);
+    // Share the same model, authentication and request queue with local clients.
+    if (options.host != "127.0.0.1" && aila::env::read_int_raw("SERINA_LOOPBACK", 0) == 1) {
+        app.addListener("127.0.0.1", options.port);
+    }
 
     std::thread initThread;
     std::thread shutdownThread;

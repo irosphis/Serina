@@ -1,0 +1,22 @@
+FROM docker.io/intel/oneapi-toolkit:2026.2.1-devel-ubuntu24.04@sha256:6fa678072ad7fd103efccc4ee3e6e3c394fac5c6c57cb3f66bcf73c8225b05a6 AS toolchain
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ninja-build intel-ocloc libze-dev libze-intel-gpu1 libze1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && command -v icpx && command -v icx && command -v sycl-ls && command -v ocloc
+CMD ["sycl-ls"]
+
+FROM toolchain AS aila
+WORKDIR /opt/serina
+ARG AILA_REV=44cf888340df65832e9c27577a6aa3eb88e4c4dd
+ARG AUREX_REV=2bf313bc19fcb9e22e2b7b07d41be8272e456a5c
+RUN git init Aila && git -C Aila fetch --depth=1 https://github.com/Blackwood416/Aila.git "$AILA_REV" \
+    && git -C Aila checkout --detach "$AILA_REV" \
+    && git init Aurex && git -C Aurex fetch --depth=1 https://github.com/Blackwood416/Aurex.git "$AUREX_REV" \
+    && git -C Aurex checkout --detach "$AUREX_REV"
+RUN cmake -S Aila -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+        -DAILA_SYCL_AOT_DG2=ON -DAILA_SYCL_DEVICE_CODE_SPLIT=per_source \
+    && cmake --build build --target Aila --parallel 2
+WORKDIR /tmp
+ENTRYPOINT ["/opt/serina/build/Aila"]
+CMD ["--help"]

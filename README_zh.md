@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>专为 Intel Arc 显卡打造的高性能 LLM 与多模态推理引擎</b><br>
-  <a href="README.md">English</a> &middot;
+  <a href="README_Aila.md">English</a> &middot;
   <a href="docs/inference-server.md">HTTP/SSE 服务文档</a> &middot;
   <a href="docs/C_API.md">C API 文档</a> &middot;
   <a href="docs/Environment_Variables.md">环境变量参考</a>

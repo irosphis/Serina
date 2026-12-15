@@ -1,251 +1,138 @@
-<p align="center">
-  <img src="assets/banner.svg" alt="Aila — An inference engine leveraging Arc graphics" width="100%">
-</p>
+# Project Serina
 
-<p align="center">
-  <b>High-performance LLM &amp; Multimodal Inference Engine for Intel Arc GPUs</b><br>
-  <a href="README_zh.md">简体中文</a> &middot;
-  <a href="docs/inference-server.md">HTTP/SSE Server</a> &middot;
-  <a href="docs/C_API.md">C API</a> &middot;
-  <a href="docs/Environment_Variables.md">Environment Variables</a>
-</p>
+Serina 在 NixOS 上使用 Intel Arc A770。当前部署的 API 使用 Qwen4-35B-A3B GSQ-RCO 3.25 位 GGUF 和 llama.cpp，单会话 256K。独立命令行与备用 API 使用 [BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)、[Aila 0.4.1](https://github.com/Blackwood416/Aila/releases/tag/0.4.1) 和 Aurex。本机已经启用常驻 API，开机自动加载模型。退出 SSH 或关闭终端不影响服务。
 
----
+## 本地开发
 
-**Aila** is a native C++ / SYCL / Level Zero inference runtime built for **Intel Arc (Xe-HPG / DG2)** GPUs and powered by **[Aurex](https://github.com/Blackwood416/Aurex)** ESIMD XMX (`dpasw`) kernels and closed native Level Zero Regular Command List Decode Graphs. It runs bitsandbytes NF4-quantized and BF16 models—including **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next (MoE Hybrid)**, **Qwen3.5 Hybrid**, **Qwen3 Dense**, **DiffusionGemma**, and co-hosted **ASR / ForcedAligner / TTS / YOLO26**—through an isolated split-runtime architecture with a zero-build offline OpenAI-compatible HTTP/SSE server and live telemetry WebUI.
+本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
 
-## ✨ Highlights
+原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 作为外部依赖固定在 `2bf313b`。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
 
-- **⚡ Aurex ESIMD XMX & Native Level Zero Engine** — Zero-spill (`0 B` scratch spill) ESIMD XMX (`dpasw`) GEMM/SwiGLU, fused NF4/W8A16 decode GEMV, ESIMD XMX QSA/GDN prefill scans, and single-submit native Level Zero Regular Command List Decode Graphs (`Qwen3`, `Qwen3.5`, `Qwen4Exp`).
-- **🧠 MoE Hybrid at 262K Context (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`)** — 2-tier GPU `AdaptiveCache` + large-page `HostArena` heterogeneous CPU/GPU execution, automatic INT8 KV quantization (`--kv-type auto` past 64K) with QSA KV streaming, lossless speculative Multi-Token Prediction (`--mtp`, greedy & `--sample` rejection sampling), optional PLE N-gram host-RAM offload (`--ple-host-ram`), and low-thermal CPU thread/spin defaults (`--cpu-threads`, default `clamp(cores/2, 1, 8)`, `500 µs` spin).
-- **🚀 DFlash 2 Block-Parallel Speculative Decoding (`--dflash2-model`)** — Opt-in external 5-layer parallel block drafter for `Qwen4-35B-A3B` (`B=8`) and `Qwen3.5` (`B=16`) across CLI & `AilaServer`. Supports both **greedy** and **lossless speculative rejection sampling** (`temperature > 0`, `top_p`, `top_k <= 64`), multi-turn snapshot/rollback (`SaveSnapshot`/`RestoreSnapshot`) & idle host suspend/resume (`262K` context L0 parity), online `Q2/nf4` quantization by default (`151.4 MB` VRAM + host-mmap codebooks), a monolithic native Level Zero Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, residency-aware adaptive 2/3/4-row verify chunking, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`), reaching **`126.9 tok/s` (`1.82–1.90×`)** on `Qwen4-35B-A3B`.
-- **🌐 Unified Console WebUI & Obsidian Monochrome TUI (`AilaServer`)** — Isolated C++17 Drogon server (Windows named pipes & Linux POSIX pipes) powering `/v1/chat/completions` (SSE streaming, reasoning budget, cross-turn `tool_call_id` reuse, LCP prefix caching & snapshot preservation on cancel, up to **16 vision images**, continuous batching), `/v1/audio/*`, and `/v1/vision/detections`. Includes the redesigned **Unified Console WebUI** (Chat with `>10K` incremental Markdown streaming and pure-decode `tok/s`, live Monitor with `GET /api/telemetry` 1 Hz DXGI/PDH telemetry & MoE residency honeycomb, Media Lab, Config, Logs) plus the interactive **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`, `--tui-seam block|smooth|tri`).
-- **🐧 Native Linux Intel Arc Support** — Linux x64 support for `Qwen4Exp` (`262K` INT8 KV, DFlash 2) and native `AilaServer` / `AilaWorker`, plus batched `process_madvise` PLE page prefetching (`AILA_Q4E_PLE_PREFETCH=1`).
-- **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
-- **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
-
----
-
-## 🖥️ Console Showcase (WebUI & Obsidian TUI)
-
-<table align="center">
-  <tr>
-    <td align="center" width="50%">
-      <img src="assets/webui-chat.png" alt="Aila Unified Console WebUI Chat" width="100%">
-      <br><sub><b>Unified Console — Chat</b> (Qwen4-35B-A3B + DFlash 2 @ <code>110.6 tok/s</code>, collapsed thinking, C++20 highlight, incremental >10K rendering)</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="assets/webui-monitor.png" alt="Aila Unified Console WebUI Monitor" width="100%">
-      <br><sub><b>Unified Console — Live Monitor</b> (live decode/prefill sparklines, VRAM/PLE telemetry, MoE 63.4% honeycomb, <code>DFlash2 B=8</code>, active slot gauges)</sub>
-    </td>
-  </tr>
-</table>
-
-<p align="center">
-  <img src="assets/tui-monitor.png" alt="Aila Obsidian Monochrome TUI Monitor" width="94%">
-  <br><sub><b>Obsidian Monochrome TUI</b> (<code>AilaServer top --seam smooth</code> under live GPU inference load: bipolar diagonal layout, 1 Hz Braille speed waves, MoE residency honeycomb, concurrent slots &amp; live log stream)</sub>
-</p>
-
----
-
-## 📦 Supported Models
-
-| Model | Architecture | Quantization | Vision | Audio (ASR / TTS) |
-|-------|-------------|--------------|--------|-------------------|
-| [Qwen4-35B-A3B](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) (`qwen4exp_nf4`) | MoE Hybrid (30 GDN + 10 QSA, 256E, PLE) | BNB NF4 | ✅ | ❌ |
-| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid (36 GDN + 12 QSA, 512E, PLE) | BNB NF4 | ✅ | ❌ |
-| [Qwen3.5-0.8B](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | Hybrid (GQA + DeltaNet) | BNB NF4, BF16 | ✅ | ❌ |
-| [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, BF16 | ❌ | ❌ |
-| [DiffusionGemma-26B-A4B-it](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ | ❌ |
-| [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
-| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ Alignment |
-| [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder (Base / CustomVoice / VoiceDesign) | BF16 | ❌ | ✅ TTS |
-| [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | End-to-End NMS-Free Detection (640×640) | FP16 | ✅ Detection | ❌ |
-| **DFlash 2 Drafter (Qwen4-35B-A3B)** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5-Layer Causal Parallel Drafter (`B=8`, `sw=2048`) | Online NF4 (default), BF16 | ❌ | ❌ |
-| **DFlash 2 Drafter (Qwen3.5-4B)** — [Hugging Face](https://huggingface.co/nchapman/Qwen3.5-4B-DFlash2) / [vLLM Mirror](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2) | 5-Layer Bidirectional Parallel Drafter (`B=16`) | Online NF4 (default), BF16 | ❌ | ❌ |
-
-> YOLO26 weights must be converted to Aila's format first; see [docs/YOLO26.md](docs/YOLO26.md).
-
----
-
-## 📊 Benchmarks (Intel Arc A770 16 GB, Windows 11)
-
-### Qwen3.5-4B (`pp=2048, tg=1024`, greedy)
-
-| Engine | Backend | Model | Prefill | Decode |
-|--------|---------|-------|--------:|-------:|
-| **Aila v0.4.1** | **Aurex ESIMD XMX + Native L0 Graph** | **Qwen3.5-4B BNB NF4 (Vision)** | **2,888 tok/s** | **66.7 tok/s** |
-| Aila v0.1.3 | SYCL + oneDNN (legacy) | Qwen3.5-4B BNB NF4 (Vision) | 1,649 tok/s | 58.0 tok/s |
-| llama.cpp b8996 | SYCL | Qwen3.5-4B Q4_K_XL | 1,290 tok/s | 28.0 tok/s |
-| llama.cpp b8996 | Vulkan | Qwen3.5-4B Q4_K_XL | 700 tok/s | 60.0 tok/s |
-
-### MoE Hybrid Models (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next`, Arc A770 16 GB + 18C Xeon / 64 GB RAM)
-
-| Model | Workload | Throughput | Notes |
-|-------|----------|-----------:|-------|
-| **Qwen4-35B-A3B BNB NF4** | 8K Prefill (`7,627 tok`, `chunk=8192`) | **2,503 tok/s** | `3.05 s`, XMX MoE + ESIMD XMX QSA + GDN XMX |
-| **Qwen4-35B-A3B BNB NF4** | Decode B1 (`Q8 LM Head`) | **75.2 tok/s** | Native L0 Replay + HC W8A16 |
-| **Qwen4-35B-A3B BNB NF4** | Decode MTP `T=2` (`Q8 LM Head`, default 8T/500µs) | **88.1 tok/s** | `code` (~32% CPU load); `70.6 tok/s` on `zh` |
-| **Qwen4-35B-A3B BNB NF4** | Decode **DFlash 2** (`--dflash2-model`, NF4 default) | **126.9 tok/s** | Greedy & lossless sampling (`code` `1.82×` / `math` `123.5 tok/s` / `qa` `95.6 tok/s`); 262K multi-turn/rollback `111–138 tok/s`; 216K prefill `1,286 tok/s` (`0.9%` vs baseline) |
-| **Qwen4-35B-A3B BNB NF4** | 262K Sparse QSA + INT8 Streamed KV (`--mtp --sample`) | **72.5 tok/s** | Lossless speculative rejection sampling on native L0 |
-| **Qwen3.8-Flash-Next BNB NF4** | 8K Prefill (`7,764 tok`, `chunk=8192`) | **678.2 tok/s** | `11.45 s` (48L, 512E, 62 GB experts) |
-| **Qwen3.8-Flash-Next BNB NF4** | Decode B1 / MTP `T=2` | **28.4 / 30.4 tok/s** | 2-tier GPU `AdaptiveCache` + large-page `HostArena` |
-
-### TTS (`Qwen3-TTS-12Hz-0.6B-Base`)
-
-| Engine | Model | RTF | Notes |
-|--------|-------|----:|-------|
-| **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | Native SG=16 BF16 GEMV (9× faster than baseline `8.08`, faster than real-time) |
-
----
-
-## 🔧 Requirements & Aurex Compatibility
-
-- **GPU (Pre-built Release Archive)**: **Intel Arc Alchemist (DG2 / Xe-HPG)** — **A770 (16 GB, primary target)**, A750, A580, A380 (`≥ 8 GB VRAM`).
-  > [!IMPORTANT]
-  > Starting with **v0.4.0**, official Windows release bundles are compiled AOT for **DG2 (`-device dg2`)** with **Aurex ESIMD XMX (`dpasw`)** and **native Level Zero** queues/graphs. Non-DG2 GPUs (e.g., Xe-LP / UHD iGPUs, or Xe2 / Battlemage B580) are **not binary-compatible** with the pre-built DG2 AOT archive; users on other XMX-capable Intel GPUs must build from source with JIT (`-Profile Dev`) or a matching target device. The OpenCL SYCL backend is no longer supported for Aurex ESIMD/L0 graph paths.
-- **OS**: Windows 10 22H2+ / Windows 11 x64.
-- **Driver**: Recent [Intel Arc Graphics Driver](https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/software/drivers.html) with Level Zero support.
-- **Runtime DLLs**: All required oneAPI 2026.2, SYCL, oneDNN, TBB, and MSVC CRT DLLs are bundled inside `Aila-vX.Y.Z-win64.zip`.
-
----
-
-## 📥 Installation & Split Runtime Layout
-
-1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.1-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/Linux-A770.md](docs/Linux-A770.md) & [docs/Linux-chat-server.md](docs/Linux-chat-server.md)).
-3. Place your model directories under `./models/` (or pass an absolute path).
-
-```text
-Aila-v0.4.1-win64/
-├── AilaServer.exe              # Pure MSVC C++17 HTTP/SSE server (zero oneAPI imports)
-├── AilaShared.dll              # Legacy C ABI host proxy
-├── AilaInference.dll           # Async C ABI host proxy
-├── <MSVC CRT host DLLs>
-└── aila_runtime/
-    ├── AilaWorker.exe          # Isolated SYCL / Aurex / Level Zero worker
-    ├── Aila.exe                # Standalone CLI executable
-    ├── licenses/soxr/
-    └── <oneAPI 2026.2, SYCL, oneDNN, TBB, and runtime DLLs>
+```bash
+git diff --stat 0.4.1..HEAD
+bash serina.sh build
+bash serina.sh test-cpu
+bash serina.sh api-build
 ```
 
-- `AilaServer.exe` automatically locates `aila_runtime\AilaWorker.exe` beside itself (no `--worker` flag needed in the extracted release).
-- Keep all binaries from the same release—strict `AILA_BUILD_ID` validation rejects mismatched server/proxy/worker versions.
-- For Python / ComfyUI / C ABI embedding, set `AILA_RUNTIME_DLL_DIR=aila_runtime` before loading `AilaShared.dll` or `AilaInference.dll`, and never add `aila_runtime` to the host `PATH` (see [docs/C_API.md](docs/C_API.md)).
+`bash serina.sh test-native` 另含 GPU 算子和 Qwen4Exp 测试。可选的 DFlash2 端到端测试会在缺少它指定的模型路径时跳过。实机性能测量单独执行。原生 CLI 和 Worker 位于 `.local/native/build`，服务端位于 `.local/native/http`。服务端测试通过才写入 `.verified`。首次原生构建前，已有安装可回退到旧版二进制。旧的 `.local/src/Aila` 仅留在本机备份，不参与编译。权重、密钥、上传内容、构建产物均不入库。
 
----
+原生后端使用 BNB NF4，当前 3.25 位 GGUF 仍通过 llama.cpp 加载。有关两种布局的差异和 256K 内存预算，参见 [Qwen4Exp 实现说明](docs/Qwen4Exp_A770.md#serina-local-fork)。
 
-## 🚀 Quick Start
+## 3.25 位 GGUF 与 256K
 
-### 🌐 HTTP / SSE Server & Offline WebUI (`AilaServer.exe`)
+GSQ 版只在本机 `http://127.0.0.1:8787/v1` 提供服务。部署、切换和内存估算见 [GSQ 3.25 使用说明](docs/gsq325.md)。执行 `bash serina.sh gsq-status` 查看实际在线后端和窗口。以下 128K 配置、60 词元每秒目标和实测成绩对应 NF4。
 
-```powershell
-# Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
-.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --kv-type auto --mtp --ple-host-ram --open
+## NF4 日常使用
 
-# Qwen4-35B-A3B with DFlash 2 block-parallel speculative decoding at 262K context (online NF4 default, greedy & lossless sampling, Obsidian TUI + WebUI)
-.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 --context 262144 --ple-host-ram --tui --open
+手机、桌面客户端和 Chatbox 网页版共用同一个 OpenAI 兼容接口。保持电脑开机、唤醒，远程设备接入同一 Tailscale 网络即可。已有客户端沿用旧密钥，不需要重复启动服务。
 
-# Lower CPU thermal load (limit cold-expert CPU pool to 6 threads; default is clamp(cores/2, 1, 8))
-.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --mtp --ple-host-ram --cpu-threads 6
+| 设置 | 值 |
+| --- | --- |
+| Base URL | `http://SERVER_TAILSCALE_IP:8787/v1` |
+| 协议和模型 ID | OpenAI Chat Completions，`serina` |
+| 上下文 | 128K（131072 词元） |
+| 最大输出 | 可省略，或填 131072。每轮按实际剩余空间收缩 |
+| 生成速度 | 目标每秒 60 词元 |
+| 本机备用地址 | `http://127.0.0.1:8787/v1` |
 
-# Qwen3.5-4B Hybrid NF4 with continuous decode batching
-.\AilaServer.exe --backend qwen35_nf4 --model .\models\Qwen3.5-4B-BNB-NF4-with-vision --sessions 4 --decode-batch-size 4 --open
+新设备需要密钥时，在项目目录用 `bash serina.sh api-key` 私下查看。服务没有公网入口。详见[客户端设置和排查](docs/phone.md)、[单卡实测](docs/measurements.md)和[双卡选型](docs/dual-arc.md)。
 
-# Co-host multimodal endpoints (ASR / ForcedAligner / TTS / YOLO26)
-.\AilaServer.exe --model .\models\Qwen3.5-4B-BNB-NF4-with-vision `
-    --asr-model .\models\Qwen3-ASR-1.7B-BNB-NF4 `
-    --tts-model .\models\Qwen3-TTS-12Hz-0.6B-Base `
-    --yolo-model .\models\yolo26\aila\n --port 8080
+## 服务维护
+
+安装脚本用 systemd 用户服务 `serina-api.service` 管理进程，重复执行 `bash serina.sh api` 不会再加载一份模型。安装时启用当前用户的 linger，让用户服务可以在登录前启动、注销后继续运行，这项设置也适用于该账号的其他已启用用户服务。模型和缓存常驻显存，待机时不会持续生成。
+
+在运行 Serina 的电脑上用安装服务的账号执行以下命令，无需 sudo。`systemctl` 和 `journalctl` 可在任意目录使用，`bash serina.sh` 需在项目目录运行。只执行需要的一行即可。
+
+| 维护操作 | 命令 |
+| --- | --- |
+| 停止服务并释放模型显存，保留自启设置 | `systemctl --user stop serina-api` |
+| 启动服务，保留自启设置 | `systemctl --user start serina-api` |
+| 重启并重新加载模型 | `systemctl --user restart serina-api` |
+| 查看状态 | `systemctl --user status serina-api --no-pager` |
+| 查询开机自启 | `systemctl --user is-enabled serina-api` |
+| 关闭本服务开机自启并停止 | `systemctl --user disable --now serina-api` |
+| 恢复开机自启并立即启动 | `systemctl --user enable --now serina-api` |
+| 查看最近日志 | `journalctl --user -u serina-api -n 40 --no-pager` |
+| 实时查看日志，按 Ctrl+C 结束查看 | `journalctl --user -u serina-api -f` |
+| 测试连接与网页跨域 | `bash serina.sh api-doctor` |
+| 验证本机普通及流式对话 | `bash serina.sh api-test` |
+
+手动停止后服务会保持停止，直到手动启动或下次按自启设置启动。停止和重启会中断正在生成的回答并释放缓存，模型文件和 API 密钥会保留。
+
+## 独占显卡的命令行模式
+
+运行独立的命令行聊天或基准测试前，请先停止服务，结束后恢复服务。普通 API 使用无需执行这些命令。
+
+```bash
+systemctl --user stop serina-api
+bash serina.sh chat
+systemctl --user start serina-api
 ```
 
-Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telemetry dashboard), **Media Lab**, **Config**, and **Logs** workbench, or run headless in the terminal with the **Obsidian Monochrome TUI** (`--tui` alongside the server, or `AilaServer top [http://host:port]` / `AilaServer --attach URL` to monitor a running instance, supporting `[1-4]` tabs, MoE residency honeycomb, live config hot-patching, and `[r]x2` restart). See [docs/inference-server.md](docs/inference-server.md) for all endpoints and options (`--api-key`, `--cors-origin`, `--config`, `--no-webui`, `--tui`).
+输入一行问题后按回车。`/clear` 清空对话，`/quit` 退出。单次调用可将 JSON 通过标准输入传给 `bash serina.sh ask`。日志写到标准错误，回答写到标准输出。
 
-### ⌨️ Standalone CLI (`aila_runtime\Aila.exe`)
+## 从头部署 NF4
 
-```powershell
-# Interactive chat
-.\aila_runtime\Aila.exe -m .\models\Qwen3.5-4B-BNB-NF4-with-vision
+宿主需要可用的 i915、渲染节点权限、Nix 和 `<nixpkgs>`、Bash、Python 3.11 以上、curl、Git、GNU tar、xz、flock 和 coreutils。运行时用 Nix 的 buildFHSEnv 提供传统 Linux 目录布局，需要可用的用户命名空间。项目没有改动宿主显卡驱动或系统电源设置。
 
-# Qwen4-35B-A3B / Qwen3.8-Flash-Next with 262K auto INT8 KV, MTP & PLE host-RAM offload
-.\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 -s 262144 --kv-type auto --mtp --ple-host-ram
-
-# Qwen4-35B-A3B with DFlash 2 speculative decoding (online NF4 default; supports --greedy and sampled generation)
-.\aila_runtime\Aila.exe -m .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 -s 262144 --ple-host-ram --greedy
-
-# Benchmark prefill & decode throughput
-.\aila_runtime\Aila.exe -m .\models\Qwen3.5-4B-BNB-NF4-with-vision -s 4096 --bench --bench-pp 2048 --bench-tg 1024
-
-# ASR transcription / Forced alignment / YOLO26 detection / Zero-shot ICL TTS voice cloning
-.\aila_runtime\Aila.exe -m .\models\Qwen3-ASR-1.7B-BNB-NF4 --transcribe input.wav
-.\aila_runtime\Aila.exe -m .\models\Qwen3-ForcedAligner-0.6B-BNB-NF4 --align-text "你好世界" --align-audio input.wav --align-lang Chinese
-.\aila_runtime\Aila.exe -m .\models\yolo26\aila\n --detect image.jpg --save-detect result.png
-.\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "你好，世界。" --ref ref.wav --ref-text "参考文本" --output-wav out.wav
+```bash
+bash serina.sh env
+bash serina.sh probe
+bash serina.sh build
+bash serina.sh test
+bash serina.sh fetch
+bash serina.sh verify
+bash serina.sh smoke
+bash serina.sh check
+bash serina.sh api-build
+bash serina.sh api
 ```
 
-Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
-- `--kv-type auto|bf16|int8` — Auto selects INT8 KV + streaming above 64K on `Qwen4Exp`.
-- `--mtp` / `--no-mtp`, `--mtp-max-context N` (default `262144`) — Speculative MTP draft/verify decoding.
-- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; vision & penalties transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
-- `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
-- `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
-- `--tui`, `--tui-compact`, `--tui-plain`, `--tui-seam block|smooth|tri`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`; press `s` in TUI to toggle `block` `▟` vs Nerd Powerline `smooth` `` diagonal seam).
+- `env` 根据 [arc.nix](tools/arc.nix) 构造环境，将 [Intel 软件包清单](tools/intel.lock) 中的 13 个安装包校验并解压到 `.local/opt`。这个环境能访问宿主文件和网络。Nix 依赖版本随本机 nixpkgs 变化。[Containerfile](containers/Containerfile) 仅用于复现上游版本，不能用它编译这个 fork。
+- `probe` 应列出 Level Zero A770。本机是 `0000:03:00.0`，设备选择器为 `level_zero:0`。如设备顺序发生变化，核对 `SERINA_PCI` 与 `ONEAPI_DEVICE_SELECTOR`。
+- `build` 读取本仓库源码并获取固定版本的 Aurex，针对 DG2 预编译，默认并行 3 个任务，`SERINA_JOBS` 可调整。`test` 构建并运行聊天解析、BNB NF4 线性层、Qwen4 GPU 算子三组测试。
+- `fetch` 从魔搭[固定修订](https://www.modelscope.cn/api/v1/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4/repo/files?Recursive=true&Revision=0bec574add582665cf9178a23bf3840136a170ad)下载 33 个权重分片及 11 个配套文件，共 33.68 GB。默认 8 路并发，支持 `SERINA_DOWNLOAD_JOBS`。中断后用同一命令续传 `.part`。另开终端执行 `bash serina.sh status` 可以查看进度和 10 秒速度估算。
+- 可选的 [DFlash 2](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) 辅助模型通过 `bash serina.sh fetch-draft` 获取。它占 790 MB，放在 `models/draft`。这台机器已经下载并通过校验。主模型仍使用内置多词预测。
+- 模型默认放在 `models/weights`。已有同版文件时，可先设置 `export SERINA_MODEL_DIR="/已有模型目录"`，跳过下载。`verify` 按 [SHA-256 清单](models/qwen4-nf4.sha256) 逐文件核对，若辅助模型已下载，会一并校验。成功时没有输出。启动时只核对所选模型文件长度。
+- `smoke` 的算术题应答 42。`check` 依次检查算术、中文提取、多轮记忆和长文本检索。预期依次为 63、周六和北厅、周三、KJ-7826。两者都要核对实际回答，进程退出码只反映运行状态。
 
----
+部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。服务会在本机回环地址和 `tailscale0` 的私网 IPv4 地址监听。首次安装后不需要再登录电脑启动 API。
 
-## 📦 Model Export (BNB NF4)
+## 命令行参数
 
-Quantize Hugging Face checkpoints to bitsandbytes NF4 using `export_bnb_nf4.py` (requires `torch`, `transformers`, `bitsandbytes` with Intel XPU):
+| 环境变量 | 默认 | 作用 |
+| --- | ---: | --- |
+| `SERINA_TPS` | 60 | 每秒目标生成词元数。0 取消限制。实际速度可能较低。此设置不限制硬件功率 |
+| `SERINA_ACCEL` | mtp | `mtp` 内置多词预测，`plain` 常规逐词生成，`dflash2` 用可选辅助模型 |
+| `SERINA_API_CONTEXT` | 131072 | 仅控制 NF4 API。可设为 32768、65536、131072、262144。256K 已验证参数与内存预算，未做满窗推理测试 |
+| `SERINA_CONTEXT` | 4096 | 提示、历史和回答共用的上下文长度 |
+| `SERINA_CHUNK` | 4096 | 预填充最大分块 |
+| `SERINA_THREADS` | 8 | CPU 处理专家计算的线程上限 |
+| `SERINA_RELEASE_CACHE` | 1 | 权重载入后，向 Linux 建议释放第 12–15 号分片的文件缓存。设为 0 可保留缓存 |
 
-```powershell
-python export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
-python export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
+`SERINA_TPS` 在推理循环中控制已接受词元的节奏，首词元立即放行，预测产生的小批量词元允许短时波动。保留视觉编码器，默认贪心解码，思考预算为 0。大表使用文件映射与预取，存放在主存中的专家使用 SYCL 主机内存。
+
+## 测试与监控
+
+```bash
+python3 -I tools/measure.py daily bash serina.sh soak
+SERINA_TPS=0 python3 -I tools/measure.py uncapped bash serina.sh soak
+python3 -I tools/plot.py uncapped daily > .local/comparison.svg
 ```
 
----
+每次换一个记录名。请按顺序测试，避免同时加载两份模型。`speed` 在同一进程中预热后生成 3 段中文，每次清空历史，默认最多 384 词元。`soak` 重复这组输入 6 次。比较加速方式时，对各组都设置 `SERINA_TPS=0`，保持其他参数相同。
 
-## 🛠️ Build from Source
+`bench` 是引擎合成测试，固定使用常规解码并关闭限速。预热 1 轮，再分别测 3 轮提示处理和逐词生成，目标为 512 个输入词元、128 个输出词元。此命令不代表日常档速度。
 
-**Prerequisites**: Windows 10/11 x64, Intel oneAPI Base Toolkit **2026.2** (`icx-cl 2026.2.0`, oneDNN, oneTBB), **Level Zero SDK 1.33+**, Visual Studio 2022+ (MSVC C++17/C++20), CMake >= 3.24, Ninja, PowerShell 7 (`pwsh`), and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
+[采样工具](tools/measure.py) 默认每 250 毫秒记录一次，将 `stdout`、`stderr`、`samples.csv`、`summary.json` 放入 `.local/results/记录名/`。三元组依次为最小、平均和最大值。`all` 包含启动和加载，`bench` 由基准计时开始日志划分，含每次生成前的输入处理，`chat` 按输入处理和生成完成日志划分。短回答可能不足一个采样间隔。
 
-```powershell
-# 1. Release / DG2 AOT Worker, CLI, Shared DLLs & Tests
-pwsh -NoProfile -File build.ps1 -BuildDir build-refactor -Profile Release
+- 显存和引擎忙碌时间来自进程的 DRM fdinfo。CPU 用量为进程树消耗的逻辑核数。RSS 含文件映射，可结合全机可用内存和交换空间判断压力。
+- GPU 温度和功耗来自 i915 hwmon。瓦数按 GPU 能量计差分计算，包含设备本身待机消耗。CPU 温度来自 k10temp。当前用户无法读取 CPU 封装能量，整机功耗未知。
+- 仅经采样工具运行时，GPU 达到 85°C、CPU 达到 96°C、GPU 报告热限频、可用内存低于 1250 MiB、交换空间新增超过 1 GiB 或运行超过 900 秒都会中止该次测试。这些是项目自定的实验保护值。
 
-# 2. Fast incremental GPU iteration (DG2 AOT, per_source) or JIT build (-Profile Dev)
-pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT
+## 本机环境与参数
 
-# 3. Pure MSVC HTTP/SSE Server (first build locks Drogon/Trantor/JsonCpp deps; subsequent builds pass -SkipDependencies)
-pwsh -NoProfile -File tools/server/build.ps1
-pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
+本机为 NixOS 26.05、Linux 7.2.6、Ryzen 9 9955HX（16 核 32 线程）、30.5 GiB 内存和 NVMe。AMD 核显负责显示，A770 由 i915 管理，查询到本地显存 16,288 MiB。项目环境中使用 IntelLLVM 2026.2.1、Intel Compute Runtime 26.18.38308.1 和 Level Zero。详见[引擎调研](docs/engines.md)。
 
-# 4. Assemble complete split-layout Windows release bundle + SHA256SUMS.txt
-pwsh -NoProfile -File tools/package-release.ps1
-```
-
-> **Manual `AilaServer` CMake commands need an MSVC developer shell.** `tools/server/build.ps1` imports the x64 MSVC environment (`VsDevCmd.bat -arch=x64 -host_arch=x64`) only inside its own process, so those variables do not persist in your shell. If you run `cmake` / `cmake --build build-refactor-server ...` manually (for example to rebuild a single target), do it from an **x64 Native Tools Command Prompt** or a shell where `VsDevCmd.bat` has already been sourced. Otherwise the build fails with a missing `INCLUDE` (`fatal error C1083: cannot open include file: 'cstddef'`) or a missing Windows SDK resource compiler (`rc.exe`). On non-English Windows code pages (such as Chinese CP936), also run `chcp 65001` in that shell first so MSVC `/showIncludes` emits UTF-8 for Ninja. The recommended way to rebuild the server is to re-run `pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies` (or `tools/package-release.ps1`, which orchestrates the worker, server, staging and packaging steps).
-
----
-
-## 🤝 Contributors
-
-Thanks to everyone whose pull requests have been merged into **Aila**:
-
-| Contributor | Merged PRs | Key Contributions |
-| :--- | :---: | :--- |
-| <a href="https://github.com/Blackwood416"><img src="https://github.com/Blackwood416.png?size=48" width="36" valign="middle" alt="Blackwood416" /></a> **[@Blackwood416](https://github.com/Blackwood416)** | Maintainer ([#2](https://github.com/Blackwood416/Aila/pull/2), [#3](https://github.com/Blackwood416/Aila/pull/3), [#28](https://github.com/Blackwood416/Aila/pull/28)) | Project creator & core maintainer (SYCL/Aurex backends, DFlash 2, `AilaServer`, Unified Console WebUI, Obsidian TUI, release engineering) |
-| <a href="https://github.com/duncanmcqueen"><img src="https://github.com/duncanmcqueen.png?size=48" width="36" valign="middle" alt="duncanmcqueen" /></a> **[@duncanmcqueen](https://github.com/duncanmcqueen)** | **6** ([#10](https://github.com/Blackwood416/Aila/pull/10), [#11](https://github.com/Blackwood416/Aila/pull/11), [#15](https://github.com/Blackwood416/Aila/pull/15), [#17](https://github.com/Blackwood416/Aila/pull/17), [#18](https://github.com/Blackwood416/Aila/pull/18), [#24](https://github.com/Blackwood416/Aila/pull/24)) | Linux Intel Arc port (`Qwen4Exp`, native `AilaServer` & `AilaWorker`), batched PLE prefetch (`process_madvise`), server deadlock fix, cross-turn `tool_call_id` reuse & Q4E diagnostics |
-| <a href="https://github.com/XiaoCXXX"><img src="https://github.com/XiaoCXXX.png?size=48" width="36" valign="middle" alt="XiaoCXXX" /></a> **[@XiaoCXXX](https://github.com/XiaoCXXX)** | **5** ([#8](https://github.com/Blackwood416/Aila/pull/8), [#19](https://github.com/Blackwood416/Aila/pull/19), [#20](https://github.com/Blackwood416/Aila/pull/20), [#21](https://github.com/Blackwood416/Aila/pull/21), [#22](https://github.com/Blackwood416/Aila/pull/22)) | Windows build & server tooling fixes (PS 5.1 stderr/hang fix in `dependencies.ps1`, `vswhere` discovery, 32-bit CMake `ze_loader.dll`, `--prefill-chunk-size` propagation, build docs) |
-
----
-
-## 🙏 Credits & License
-
-- **[Aurex](https://github.com/Blackwood416/Aurex)** — ESIMD XMX (`dpasw`) compute kernels & native Level Zero Decode Graph runtime
-- **[oneDNN](https://github.com/oneapi-src/oneDNN)** — Auxiliary deep learning primitives
-- **[bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)** — NF4 quantization format & LUT reference
-- **[Drogon](https://github.com/drogonframework/drogon)** & **[simdjson](https://github.com/simdjson/simdjson)** — High-concurrency HTTP/SSE serving & fast JSON parsing
-- **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — Native C++ Jinja chat template engine
-- **[libsoxr](https://sourceforge.net/projects/soxr/)** (LGPL v2.1) & **[dr_libs](https://github.com/mackron/dr_libs)** — Audio resampling & decoding
-
-See [LICENSE](LICENSE) for details (`third_party/soxr` retains [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)).
+模型启动失败时先看 `probe` 和 `verify`，再查标准错误日志。出现内存不足时先关掉其他模型实例，保留 PLE 文件映射，尝试缩小预填充分块。

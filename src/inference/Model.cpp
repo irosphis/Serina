@@ -15,6 +15,7 @@
 #include "ops/Ops.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
+#include "memory/Qwen4ExpShardCache.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 #include "vision/Qwen35VisionEncoder.hpp"
@@ -1803,6 +1804,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             if (released_shards > 0) {
                 AILA_LOG_INFO("[Qwen4Exp] Released %zu unused safetensors shard mapping(s)",
                               released_shards);
+                aila::memory::AdviseReleasedExpertShards(modelDirectory);
             }
         }
         loaded->workspace = std::make_unique<detail::ExecutionWorkspace>();

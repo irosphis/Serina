@@ -1,5 +1,7 @@
 #include "engine/Engine.hpp"
 #include "chat/AssistantOutputParser.hpp"
+#include "generation/TokenPacer.hpp"
+#include <chrono>
 
 void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& prompt_ids,
                                            const std::vector<int>& generated_ids,
@@ -948,6 +950,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             AILA_LOG_INFO("[GenerateMessages] Full prefill: %d tokens", total_prompt_len);
         }
 
+        aila::generation::TokenPacer pacer;
         if (mtp_state_ && (total_vision_tokens > 0 || total_audio_tokens > 0)) {
             mtp_state_->valid = false;
         }
@@ -1038,6 +1041,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
                     if (current_token == last_token) same_token_run++;
                     else { same_token_run = 1; last_token = current_token; }
+                    pacer.Wait();
                     generated_token_ids.push_back(current_token);
                     generated_count++;
                     if (same_token_run >= 48) {
@@ -1254,6 +1258,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     same_token_run = 1;
                     last_token = current_token;
                 }
+                pacer.Wait();
                 generated_token_ids.push_back(current_token);
                 int step_index = generated_count;
                 generated_count++;
@@ -1394,6 +1399,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         last_token = current_token;
                     }
 
+                    pacer.Wait();
                     generated_token_ids.push_back(current_token);
                     int step_index = generated_count;
                     generated_count++;
@@ -1454,6 +1460,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         last_token = current_token;
                     }
 
+                    pacer.Wait();
                     generated_token_ids.push_back(current_token);
                     int step_index = generated_count;
                     generated_count++;

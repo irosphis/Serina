@@ -39,6 +39,21 @@ void ExpectError(ErrorCode code, Callable&& callable) {
     throw std::runtime_error("Expected an inference Error");
 }
 
+void TestTokenPacing() {
+    using Pacer = aila::generation::TokenPacer;
+    const auto start = Pacer::Clock::time_point{} + 100s;
+    Pacer paced(50);
+    Expect(paced.Deadline(start) == start, "First accepted token must not wait");
+    Expect(paced.Deadline(start + 1ms) == start + 20ms, "50 tokens/s must use 20 ms slots");
+    Expect(paced.Deadline(start + 60ms) == start + 40ms, "Retain short catch-up credit");
+    Expect(paced.Deadline(start + 3s) == start + 3s, "Discard stale burst credit after a pause");
+    Expect(paced.Deadline(start + 3s) == start + 3020ms, "Resume pacing after a pause");
+    Pacer other(50);
+    Expect(other.Deadline(start + 1ms) == start + 1ms, "Requests must not share pacing state");
+    Pacer uncapped(0);
+    Expect(uncapped.Deadline(start) == start && uncapped.Deadline(start) == start, "Disabled rate");
+}
+
 struct FakeModel {
     // Represents model resources retained by a session, independently of a
     // caller's model handle. No device runtime is linked into this test.
@@ -1524,6 +1539,7 @@ void TestToolCallGuardAndStopTokenId() {
 
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
+        {"Serina accepted-token pacing", TestTokenPacing},
         {"prefill chunk remaining phase metadata", TestPrefillChunkPhaseRemaining},
         {"tool call EOS guard and exact stopTokenId reporting", TestToolCallGuardAndStopTokenId},
         {"decode window prefix, stop, tail and cancellation", TestDecodeWindowCommit},

@@ -6,6 +6,25 @@
 
 ---
 
+## Serina local fork
+
+Serina builds this repository directly with the oneAPI toolchain on NixOS. Native Qwen4Exp inference still loads the pinned BNB NF4 safetensors. The GSQ-RCO checkpoint stays on a separate [GGUF backend](gsq325.md). There is no matched performance comparison between these paths.
+
+With the 40-layer 35B geometry, the 10 full-attention layers have 2 KV heads with 256 elements each. INT8 K and V use one FP32 scale per head. The full host KV payload is 1,300 MiB at 128K and 2,600 MiB at 256K. With 16,384 resident tokens and compressed indexer keys, growth on device in the session planner is 80 MiB for compressed keys and 1.25 MiB for block maps. This excludes weights, temporary buffers, the driver and additional sessions. [SessionMemoryTests](../tests/inference/SessionMemoryTests.cpp) checks the plan without allocating a model. The NF4 launcher retains 128K by default. The 256K option is covered by request-budget and memory tests only.
+
+The [pinned GSQ-RCO files](../tools/gsq.lock) contain 911 tensors in the first shard and one Q8_0 table of shape 128 × 160003584 in the second shard. The first shard uses 13 tensor encodings. Across the 40 decoder layers, the 120 routed-expert tensors excluding MTP are distributed as follows.
+
+| GGML encoding | Tensor count |
+| --- | ---: |
+| IQ3_S | 66 |
+| IQ2_S | 22 |
+| IQ2_XXS | 11 |
+| IQ3_XXS | 10 |
+| IQ2_XS | 9 |
+| IQ1_M | 2 |
+
+The advertised 3.25 bits per weight is an average. The native NF4 loader and its 16-entry lookup table cannot decode these six expert encodings. The other seven encodings are F32, BF16, Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS.
+
 ## 1. Hardware & Model Overview
 
 | Component | Value |

@@ -12,6 +12,18 @@ $env:AILA_KV_QUANT = "0"
 
 ---
 
+## Serina native launcher
+
+These settings apply to the NF4 CLI and worker. The separate GGUF service has its own context configuration.
+
+| Variable | Serina setting | Effect |
+| --- | --- | --- |
+| `SERINA_TPS` | 60 | Per-generation pacing for accepted tokens, shared by CLI and single-slot API code. Set to 0 to disable. The raw engine defaults to 0. |
+| `SERINA_RELEASE_CACHE` | 1 | Linux only. Advise release of expert-only shards 12 through 15 for the pinned NF4 files. The raw engine defaults to 0. |
+| `SERINA_API_CONTEXT` | 131072 | NF4 API total context. The launcher accepts 32768, 65536, 131072 and 262144. |
+| `SERINA_FIT_OUTPUT` | 1 in the API | Clamp requested output length to available space after rendering the prompt. |
+| `SERINA_LOOPBACK` | 1 in the API | Bind loopback as well when the NF4 listener uses the Tailscale IP. |
+
 ## Windows Runtime Isolation
 
 | Variable | Type | Default | Description |

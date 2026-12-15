@@ -228,6 +228,31 @@ void TestQwen4ExpSessionMemory() {
            "Auto KV stream stays off at 64K INT8");
     Expect(aila::memory::qwen4exp_kv_stream_plan(131072, 0, 1).enabled,
            "Auto KV stream turns on at 128K INT8");
+
+    // Serina's 35B geometry has ten full-attention layers. For INT8 the
+    // authoritative host cache includes one FP32 scale per head for K and V.
+    Qwen4ExpTextConfig small;
+    small.num_hidden_layers = 40;
+    small.hidden_size = small.ple_embed_dim = 2048;
+    small.hc_lowrank = 256;
+    small.num_attention_heads = 16;
+    small.linear_num_value_heads = 32;
+    small.num_experts = 256;
+    small.num_experts_per_tok = 8;
+    small.moe_intermediate_size = small.shared_expert_intermediate_size = 512;
+    constexpr int resident = 16384;
+    constexpr size_t mib = size_t{1} << 20;
+    const auto plan = aila::memory::qwen4exp_kv_stream_plan(262144, resident, 1);
+    Expect(plan.enabled && plan.residentTokens == resident && plan.blockCount == 65536,
+           "256K stream must address all blocks without expanding the resident pool");
+    const auto at128 = aila::memory::qwen4exp_session_memory(small, 131072, 0, 1, resident);
+    const auto at256 = aila::memory::qwen4exp_session_memory(small, 262144, 0, 1, resident);
+    Expect(aila::memory::qwen4exp_kv_bytes(small, 262144, 1).total() == 2600 * mib,
+           "35B 256K host KV payload must include 2560 MiB of data and 40 MiB of scales");
+    Expect(at256.hostBytes - at128.hostBytes == 1300 * mib,
+           "Only the host KV payload should double at a fixed resident pool size");
+    Expect(at256.deviceBytes - at128.deviceBytes == 80 * mib + 10 * 32768 * sizeof(int32_t),
+           "Only compressed indexer keys and the ten block maps should grow on the GPU");
 }
 
 } // namespace

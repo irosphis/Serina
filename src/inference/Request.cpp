@@ -214,9 +214,15 @@ StepResult RequestState::Step(size_t outputSlots) {
     // Flush after releasing the snapshot/session/device locks, but while the
     // step guard still rejects recursive Step calls from a logging callback.
     aila::ScopedLogDeferral deferLogs;
-    std::lock_guard<std::mutex> lock(stepMutex);
-
-    return StepLocked(outputSlots);
+    StepResult result;
+    {
+        std::lock_guard<std::mutex> lock(stepMutex);
+        result = StepLocked(outputSlots);
+    }
+    // StepFlagRelease still serializes this request, but compute and snapshot
+    // locks have been released before any sleep.
+    if (result.tokenId) pacer.Wait();
+    return result;
 }
 
 bool RequestState::PrepareThinkingClose() {

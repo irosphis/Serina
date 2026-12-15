@@ -2,6 +2,7 @@
 
 #include "inference/Session.hpp"
 #include "generation/ThinkingBudget.hpp"
+#include "generation/TokenPacer.hpp"
 #include "generation/ToolCallGuard.hpp"
 
 #include <array>
@@ -138,6 +139,7 @@ private:
     std::mt19937 rng;
     std::atomic<bool> stepInProgress{false};
     mutable std::mutex stepMutex;
+    generation::TokenPacer pacer;
     std::atomic<bool> cancelRequested{false};
     RequestSnapshot snapshot;
     int pendingToken = -1;

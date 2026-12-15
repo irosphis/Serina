@@ -697,20 +697,41 @@ void PromptAndServerLimits(const Fixture& fixture) {
            "Omitted max_tokens should adapt to remaining context when smaller than settings.maxNewTokens");
     settings.maxContextTokens = settings.maxPromptTokens;
     ExpectError([&] { PrepareChat(Serialize(Request()), fixture.tokenizer, settings); }, 400, "context_length_exceeded");
-    {
+    for (const uint32_t context : {131072u, 262144u}) {
         auto longSettings = fixture.settings;
-        longSettings.maxContextTokens = 131072;
-        longSettings.maxPromptTokens = 131072;
-        longSettings.maxNewTokens = 131071;
+        longSettings.maxContextTokens = context;
+        longSettings.maxPromptTokens = context;
+        longSettings.maxNewTokens = context - 1;
         auto longBody = Request();
         longBody["max_tokens"] = 65536;
         const auto longPrep = PrepareChat(Serialize(longBody), fixture.tokenizer, longSettings);
         Expect(!longPrep.autoMaxNewTokens && longPrep.options.generation.maxNewTokens == 65536,
-               "Explicit >32K max_tokens should be accepted within 128K context");
+               "Explicit >32K max_tokens should be accepted within a long context");
         const auto longAuto = PrepareChat(Serialize(Request()), fixture.tokenizer, longSettings);
         const uint32_t expectedRem = longSettings.maxContextTokens - static_cast<uint32_t>(longAuto.promptIds.size());
         Expect(longAuto.autoMaxNewTokens && longAuto.options.generation.maxNewTokens == expectedRem,
-               "Omitted max_tokens in 128K context should adapt to full remaining context");
+               "Omitted max_tokens should adapt to full remaining context");
+        longSettings.fitOutputToContext = true;
+        for (const char* field : {"max_tokens", "max_completion_tokens"}) {
+            auto request = Request();
+            request[field] = context;
+            const auto fit = PrepareChat(Serialize(request), fixture.tokenizer, longSettings);
+            Expect(!fit.autoMaxNewTokens && fit.options.generation.maxNewTokens == expectedRem,
+                   "A full-window client budget should fit the rendered prompt");
+            request[field] = 17;
+            Expect(PrepareChat(Serialize(request), fixture.tokenizer, longSettings).options.generation.maxNewTokens == 17,
+                   "A smaller client budget must still be honored");
+            request[field] = 0;
+            ExpectError([&] { PrepareChat(Serialize(request), fixture.tokenizer, longSettings); }, 400, "invalid_parameter", field);
+        }
+        auto nearlyFull = longSettings;
+        nearlyFull.maxContextTokens = static_cast<uint32_t>(longAuto.promptIds.size()) + 5;
+        nearlyFull.maxNewTokens = nearlyFull.maxContextTokens - 1;
+        longBody["max_tokens"] = 17;
+        Expect(PrepareChat(Serialize(longBody), fixture.tokenizer, nearlyFull).options.generation.maxNewTokens == 5,
+               "A large request must shrink to the last five tokens");
+        nearlyFull.maxContextTokens -= 5;
+        ExpectError([&] { PrepareChat(Serialize(longBody), fixture.tokenizer, nearlyFull); }, 400, "context_length_exceeded");
     }
     settings.maxContextTokens = 4096; --settings.maxPromptTokens;
     ExpectError([&] { PrepareChat(Serialize(body), fixture.tokenizer, settings); }, 400, "invalid_parameter", "messages");

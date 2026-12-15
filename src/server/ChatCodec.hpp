@@ -45,6 +45,8 @@ struct ChatSettings {
     bool allowVision = false;
     uint32_t maxVisionImages = ipc::v2::kMaxVisionImages;
     chat::ReasoningEffortCapabilities reasoningEffort;
+    // Treat explicit client limits as ceilings even near the context boundary.
+    bool fitOutputToContext = false;
 };
 
 struct ChatVisionImage {

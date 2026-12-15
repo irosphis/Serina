@@ -1009,7 +1009,9 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     }
     for (const char* field : {"max_tokens", "max_completion_tokens"}) {
         if (root.isMember(field) && !root[field].isNull()) {
-            generation.maxNewTokens = static_cast<uint32_t>(Unsigned(root[field], field, settings.maxNewTokens, false));
+            const auto ceiling = settings.fitOutputToContext ? settings.maxContextTokens : settings.maxNewTokens;
+            const auto requested = static_cast<uint32_t>(Unsigned(root[field], field, ceiling, false));
+            generation.maxNewTokens = std::min(settings.maxNewTokens, requested);
             prepared.autoMaxNewTokens = false;
         }
     }
@@ -1298,12 +1300,12 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         if (ids.empty() || ids.size() > settings.maxPromptTokens) {
             Invalid("messages", "Rendered prompt token count exceeds the server limit or is empty");
         }
-        if (prepared.autoMaxNewTokens) {
+        if (prepared.autoMaxNewTokens || settings.fitOutputToContext) {
             if (ids.size() >= settings.maxContextTokens) {
                 throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "messages");
             }
             const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
-            generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
+            generation.maxNewTokens = std::min(generation.maxNewTokens, remaining);
         } else if (ids.size() > settings.maxContextTokens || generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
             throw ApiError(400, "context_length_exceeded", "Prompt and requested completion do not fit the configured context", "max_completion_tokens");
         }
@@ -1409,14 +1411,15 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
     if (ids.empty() || ids.size() > settings.maxPromptTokens) {
         Invalid("messages", "Rendered multimodal prompt token count exceeds the server limit or is empty");
     }
-    if (prepared.autoMaxNewTokens) {
+    if (prepared.autoMaxNewTokens || settings.fitOutputToContext) {
         if (ids.size() >= settings.maxContextTokens) {
             throw ApiError(400, "context_length_exceeded",
                            "Multimodal prompt fills or exceeds the configured context",
                            "messages");
         }
         const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
-        prepared.options.generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
+        auto& maxTokens = prepared.options.generation.maxNewTokens;
+        maxTokens = std::min(maxTokens, remaining);
         if (prepared.autoThinkingReserve && prepared.options.thinkingBudget) {
             const uint32_t maxNew = prepared.options.generation.maxNewTokens;
             if (maxNew < 4096) {

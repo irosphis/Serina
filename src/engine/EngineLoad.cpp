@@ -1,4 +1,5 @@
 #include "engine/Engine.hpp"
+#include "memory/Qwen4ExpShardCache.hpp"
 
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
               const std::string& lora_dir) {
@@ -556,6 +557,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             if (released_shards > 0) {
                 AILA_LOG_INFO("[Qwen4Exp] Released %zu unused safetensors shard mapping(s)",
                               released_shards);
+                aila::memory::AdviseReleasedExpertShards(model_dir);
             }
         }
         bool is_exact_q35_0p8b_spec =
