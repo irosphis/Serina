@@ -40,6 +40,9 @@ public:
     void Restore(const Mark& mark);
     void Reset();
     void Append(Kv key, const Kv& value, const IndexKey& rawIndex, const IndexKey& indexNorm);
+    // Import a complete pool at a time. Index data is consumed on its fourth row.
+    void AppendEncoded(const int8_t* k, const int8_t* v, const float* ks, const float* vs, const int8_t* index,
+                       float indexScale);
     void Attend(Queries query, IndexQueries indexQuery, Queries& output);
     size_t SelectedCount() const { return selectedCount; }
     size_t SelectedRow(size_t rank) const;
@@ -48,6 +51,7 @@ private:
     struct Page;
     struct Score { float value; uint32_t block; };
     static constexpr size_t PageSize = 1024;
+    Page& CurrentPage();
     void Select(IndexQueries& queries);
     const size_t capacity;
     size_t length = 0, selectedCount = 0;

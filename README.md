@@ -1,6 +1,6 @@
 # Project Serina
 
-Serina 在 NixOS 上使用 Intel Arc A770。当前部署的 API 使用 Qwen4-35B-A3B GSQ-RCO 3.25 位 GGUF 和 llama.cpp，单会话 256K。可切换到本仓库的原生 GSQ 后端，直接使用同一套 GGUF。另一套可选后端使用 [BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)、[Aila 0.4.1](https://github.com/Blackwood416/Aila/releases/tag/0.4.1) 和 Aurex。本机已经启用常驻 API，开机自动加载模型。退出 SSH 或关闭终端不影响服务。
+Serina 在 NixOS 上使用 Intel Arc A770。本机 API 使用 Qwen4-35B-A3B GSQ-RCO 3.25 位 GGUF，单会话 256K。原生高速模式通过 Aila 和 Aurex 在显卡上常驻 40 层专家权重，也可选择原生低显存模式或 llama.cpp Vulkan。另一套可选后端使用 [BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)、[Aila 0.4.1](https://github.com/Blackwood416/Aila/releases/tag/0.4.1) 和 Aurex。本机已经启用常驻 API，开机自动加载模型。退出 SSH 或关闭终端不影响服务。
 
 ## 本地开发
 
@@ -28,7 +28,7 @@ bash serina.sh gsq-check --layer 39
 
 这项检查不会生成文本、占用 GPU 或切换服务。它只抽样读取权重。要检查两份完整文件的 SHA-256，请运行 `bash serina.sh gsq-verify`。原生 GSQ 的数值对照与 256K 内存预算见 [Qwen4Exp 实现说明](docs/Qwen4Exp_A770.md#serina-local-fork)。
 
-在 A770 上，`gsq-arc` 会依次检查 40 个主层与第 41 个 MTP 草稿层的路由、XMX 专家计算、共享专家和缓存换入换出。它使用固定向量逐层验证，每次只为一层申请显存。测试期间会占用部分 GPU 算力，不会重启 API。单层耗时不能直接换算成整模型生成速度。
+在 A770 上，`gsq-arc` 会依次检查 40 个主层与第 41 个 MTP 草稿层的路由、专家计算、共享专家和缓存换入换出。它使用固定向量逐层验证，每次只为一层申请显存。测试期间会占用部分 GPU 算力，不会重启 API。单层耗时不能直接换算成整模型生成速度。
 
 ```bash
 bash serina.sh test-aurex
@@ -41,12 +41,14 @@ bash serina.sh gsq-arc --layer 0 --bench
 GSQ 版只在本机 `http://127.0.0.1:8787/v1` 提供服务。部署、切换和内存估算见 [GSQ 3.25 使用说明](docs/gsq325.md)。执行 `bash serina.sh gsq-status` 查看实际在线后端和窗口。服务正在运行时，可直接切换引擎。切换会校验文件、等待空闲、短暂重启并验证回答。地址、密钥和模型名 `serina` 保持不变。
 
 ```bash
-bash serina.sh arc-enable  # 试用本仓库的原生 GSQ，后端标识 gsq-arc
+bash serina.sh fast-enable # 原生 GSQ，256 个专家全部常驻，后端标识 gsq-fast
+bash serina.sh api-test --speed  # 测量三组 384 词元的流式响应
+bash serina.sh arc-enable  # 原生 GSQ 低显存模式，后端标识 gsq-arc
 bash serina.sh gsq-status
 bash serina.sh gsq-enable  # 切回 Vulkan，后端标识 gsq325
 ```
 
-原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。当前这台 A770 上，原生版在短问答中占用的显存更少，同题生成速度仍低于 Vulkan。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。以下 128K 配置、60 词元每秒目标和实测成绩对应 NF4。
+原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。高速模式用更多显存换取更高的生成速度。前 32K 词元的注意力缓存在 GPU，超过后转入主机内存，生成会变慢。长提示仍需逐词处理。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。以下 128K 配置、60 词元每秒目标和实测成绩对应 NF4。
 
 ## NF4 日常使用
 

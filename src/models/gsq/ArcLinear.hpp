@@ -4,7 +4,12 @@
 
 #include <memory>
 
-namespace aurex { class Context; }
+namespace aurex {
+class Context;
+namespace gsq {
+struct List;
+}
+} // namespace aurex
 
 namespace aila::gsq {
 
@@ -24,6 +29,7 @@ class ArcLinear {
 public:
     ArcLinear(ArcLinearWorkspace& workspace, const Tensor& matrix, size_t inputs, size_t outputs);
     ~ArcLinear();
+    void Append(const aurex::gsq::List& list, const float* x, float* y) const;
     void Apply(const float* x, float* y) const;
     void ApplyPair(const float* x0, const float* x1, float* y0, float* y1) const;
     template<size_t K, size_t N>

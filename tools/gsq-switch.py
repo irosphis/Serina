@@ -15,6 +15,9 @@ CONFIG = ROOT / ".local/api"
 SELECTOR = CONFIG / "backend"
 DEST = ROOT / "models/gsq325"
 UNIT = "serina-api.service"
+ARC = ("gsq-arc", "gsq-fast")
+GSQ = ("gsq325", *ARC)
+BACKENDS = ("nf4", *GSQ)
 SIZES = [
     (int(size), name)
     for size, _, name in (row.split() for row in (ROOT / "tools/gsq.lock").read_text().splitlines())
@@ -116,7 +119,7 @@ def health(target, smoke=False):
     model = next(m for m in data if m["id"] == "serina")
     expected = "qwen4exp_nf4" if target == "nf4" else target
     if model.get("backend") != expected or (
-        target in ("gsq325", "gsq-arc") and model.get("context_length") != 262144
+        target in GSQ and model.get("context_length") != 262144
     ):
         raise RuntimeError("Backend or context mismatch")
     if smoke:
@@ -144,17 +147,17 @@ def switch(target):
 
 def locked_switch(target):
     original = selected()
-    if original not in ("nf4", "gsq325", "gsq-arc"):
+    if original not in BACKENDS:
         raise RuntimeError("Unknown original backend")
     if target == original:
         status()
         return
-    if target in ("gsq325", "gsq-arc"):
+    if target in GSQ:
         if progress()[2] != 2:
             raise RuntimeError("GSQ 下载和校验尚未完成，保留原服务")
         subprocess.run(
             [ROOT / ".local/gsq-python/bin/python3", "-I", "tools/gsq-api.py",
-             "--check-arc" if target == "gsq-arc" else "--check"],
+             "--check-arc" if target in ARC else "--check"],
             check=True,
             timeout=30,
         )
@@ -170,7 +173,7 @@ def locked_switch(target):
     try:
         write_selector(target)
         systemctl("restart")
-        health(target, smoke=target in ("gsq325", "gsq-arc"))
+        health(target, smoke=target in GSQ)
     except BaseException:
         print(f"切换未通过，恢复 {original}", flush=True)
         write_selector(original)
@@ -186,7 +189,7 @@ if __name__ == "__main__":
     arg = sys.argv[1]
     if arg == "status":
         status()
-    elif arg in ("nf4", "gsq325", "gsq-arc"):
+    elif arg in BACKENDS:
         switch(arg)
     else:
-        raise SystemExit("Use status, nf4, gsq325 or gsq-arc")
+        raise SystemExit("Use status, nf4, gsq325, gsq-arc or gsq-fast")

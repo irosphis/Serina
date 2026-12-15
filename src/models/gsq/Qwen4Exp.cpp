@@ -3,12 +3,25 @@
 
 #include <algorithm>
 #include <cmath>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <numeric>
 #include <stdexcept>
 
 namespace aila::gsq {
 namespace {
 using Model = Qwen4Exp;
+#ifdef __linux__
+// Limit speculative I/O to the requested pages in the random-access PLE table.
+void advise(const Tensor& t, size_t row, size_t count, int advice) {
+    static const size_t pagesize = sysconf(_SC_PAGESIZE);
+    const auto addr = reinterpret_cast<uintptr_t>(t.Row(row));
+    const auto offset = addr % pagesize;
+    madvise(reinterpret_cast<void*>(addr - offset), offset + count * t.Stride(), advice);
+}
+#endif
 
 const Tensor* projection(const Shard& shard, const std::string& name, size_t width,
                          size_t rows, size_t experts = 1) {
@@ -76,6 +89,9 @@ Qwen4Exp::Qwen4Exp(const std::string& mainPath, const std::string& plePath)
     if (main.Tensors().count(name) || table->Type() != Encoding::Q8_0) {
         throw std::runtime_error("Expected separate Q8_0 n-gram table");
     }
+#ifdef __linux__
+    advise(*table, 0, table->Rows(), MADV_RANDOM);
+#endif
     const auto eosId = main.Number("qwen4exp.ple.eos_token_id");
     if (eosId >= 248320) throw std::runtime_error("Bad PLE EOS");
     eos = static_cast<int>(eosId);
@@ -115,6 +131,9 @@ Qwen4Exp::Vector Qwen4Exp::LookupNgram(const int* history, size_t count) const {
     }
     int64_t ids[16];
     ComputeQwen4ExpNgramIds(tail, length, 1, multipliers.data(), vocab.data(), offsets.data(), ids, eos);
+#ifdef __linux__
+    for (size_t h = 0; h < 16; ++h) advise(*table, ids[h], 1, MADV_WILLNEED);
+#endif
     Vector result;
     for (size_t h = 0; h < 16; ++h) table->Decode(ids[h], result.data() + 128*h, 128);
     return result;

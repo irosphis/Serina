@@ -14,6 +14,7 @@ public:
         size_t context = 262144;
         size_t slots = 192;
         bool mtp = false;
+        bool resident = false;
     };
 
     // All GPU resources are destroyed before the caller-owned context and model.
@@ -27,6 +28,7 @@ public:
 
     // Consume one input token. Logits are optional during prompt processing.
     void Step(int token, Logits* logits);
+    int StepGreedy(int token, Logits& scratch);
     // Consume token, plus an optional verified greedy successor. On rejection
     // return -1 and leave the state and next logits exactly as after Step.
     int VerifyGreedy(int token, Logits& next);

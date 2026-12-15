@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <sstream>
 #ifdef __linux__
@@ -35,6 +37,56 @@ std::vector<int> chat(const Tokenizer& t, const std::string& message, bool think
                     (thinking ? "" : "</think>"));
 }
 
+// Compare the same teacher-forced prefix with the host-managed layer loop.
+// An independent warmup is required because this decoder owns its own state.
+using Checkpoints = std::vector<ArcDecoder::Logits>;
+Checkpoints checkpoints(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+    const auto ids = chat(tokenizer, "请只回复数字 42。", false);
+    decoder.Reset();
+    Checkpoints result;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (i % 8 == 0 || i + 1 == ids.size()) {
+            result.emplace_back();
+            decoder.Step(ids[i], &result.back());
+        } else
+            decoder.Step(ids[i], nullptr);
+    }
+    return result;
+}
+
+void compare(const Checkpoints& expected, const Checkpoints& actual) {
+    if (expected.empty() || expected.size() != actual.size()) throw std::runtime_error("Missing logit checkpoints");
+    auto top = [](const auto& logits) {
+        std::vector<int> ids(logits.size());
+        std::iota(ids.begin(), ids.end(), 0);
+        std::partial_sort(ids.begin(), ids.begin() + 5, ids.end(),
+                          [&](int a, int b) { return logits[a] == logits[b] ? a < b : logits[a] > logits[b]; });
+        ids.resize(5);
+        return ids;
+    };
+    bool passed = true;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto& a = expected[i];
+        const auto& b = actual[i];
+        double dot = 0, aa = 0, bb = 0;
+        for (size_t j = 0; j < a.size(); ++j) {
+            dot += double(a[j]) * b[j];
+            aa += double(a[j]) * a[j];
+            bb += double(b[j]) * b[j];
+        }
+        const double cosine = dot / std::sqrt(aa * bb);
+        const auto first = top(a), second = top(b);
+        const auto common = std::count_if(first.begin(), first.end(), [&](int id) {
+            return std::find(second.begin(), second.end(), id) != second.end();
+        });
+        std::cerr << "Logit checkpoint " << i << " cosine=" << cosine << " top1=" << first[0] << "/" << second[0]
+                  << " overlap=" << common << "/5\n";
+        // Require the real-model top-1 and top-5 overlap plus a tighter cosine bound.
+        passed &= cosine >= 0.999 && first[0] == second[0] && common >= 4;
+    }
+    if (!passed) throw std::runtime_error("Resident decoder checkpoint mismatch");
+}
+
 struct Sampling {
     double temperature = 0, topP = 1;
     size_t budget = 0;
@@ -54,11 +106,21 @@ struct Sampling {
         }
         size_t count = weights.size();
         if (topP < 1) {
-            std::sort(weights.rbegin(),weights.rend());
             const double target = topP*sum;
             sum = 0;
             count = 0;
-            do { sum += weights[count++].first; } while (sum < target && count < weights.size());
+            // Usually only a small fraction of the vocabulary is in the
+            // nucleus. Partition before sorting, keeping all of the mass in
+            // the target. Sort the tail too if the requested p needs it.
+            const auto tail = std::partition(weights.begin(), weights.end(),
+                                             [](const auto& w) { return w.first >= 1.e-4; });
+            std::sort(weights.begin(), tail, std::greater<>{});
+            const auto prefix = size_t(tail - weights.begin());
+            do { sum += weights[count++].first; } while (sum < target && count < prefix);
+            if (sum < target) {
+                std::sort(tail, weights.end(), std::greater<>{});
+                while (count < weights.size() && sum < target) sum += weights[count++].first;
+            }
         }
         double sample = std::generate_canonical<double,53>(generator)*sum;
         for (size_t i = 0; i < count; ++i) if ((sample -= weights[i].first) < 0) return weights[i].second;
@@ -93,9 +155,14 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     auto before = decoder.CacheStats();
     ArcDecoder::Logits logits;
     auto start = Clock::now();
+    const bool greedy = !verify && (!sampling || !sampling->temperature);
+    int winner = -1;
     for (size_t i = 0; i < ids.size(); ++i) {
         if (sampling && cancelled()) return {};
-        decoder.Step(ids[i], i+1 == ids.size() ? &logits : nullptr);
+        if (i + 1 == ids.size() && greedy)
+            winner = decoder.StepGreedy(ids[i], logits);
+        else
+            decoder.Step(ids[i], i + 1 == ids.size() ? &logits : nullptr);
         if (sampling && (i+1)%64 == 0) std::cout << "prefill" << std::endl;
     }
     const auto promptTime = seconds(start);
@@ -115,7 +182,9 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     };
     while (generated < limit) {
         if (sampling && cancelled()) return {};
-        int next = sampling ? sampling->Pick(logits) : int(std::max_element(logits.begin(),logits.end())-logits.begin());
+        int next = greedy     ? winner
+                   : sampling ? sampling->Pick(logits)
+                              : int(std::max_element(logits.begin(), logits.end()) - logits.begin());
         if (sampling && sampling->budget) {
             const int end = tokenizer.special_token_id("</think>");
             if (generated >= sampling->budget) next = end;
@@ -131,7 +200,10 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
                 ++accepted;
                 emit(bonus);
             }
-        } else decoder.Step(next,&logits);
+        } else if (greedy)
+            winner = decoder.StepGreedy(next, logits);
+        else
+            decoder.Step(next, &logits);
     }
     if (sampling) std::cout << "done " << generated << " " << (generated == limit ? "length" : "stop");
     std::cout << std::endl;
@@ -192,7 +264,11 @@ int main(int argc, char** argv) try {
     for (int i = 4; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--no-think") thinking = false;
-        else if (arg == "--worker") serve = true;
+        else if (arg == "--resident") {
+            opts.resident = true;
+            opts.slots = 256;
+        } else if (arg == "--worker")
+            serve = true;
         else if (arg == "--verify-mtp") opts.mtp = true;
         else if (arg == "--self-test") selfTest = true;
         else if (arg == "--context" && i+1 < argc) opts.context = number(argv[++i]);
@@ -201,6 +277,8 @@ int main(int argc, char** argv) try {
         else if (arg == "--prompt" && i+1 < argc) prompt = argv[++i];
         else throw std::invalid_argument("Unknown or incomplete GSQ argument " + std::string(arg));
     }
+    if (opts.resident && (opts.mtp || opts.slots != 256))
+        throw std::invalid_argument("Resident mode requires all 256 experts and disables MTP");
     if (serve && (selfTest || opts.mtp || !prompt.empty())) throw std::invalid_argument("Worker mode is exclusive");
     if (!serve && !selfTest && prompt.empty()) throw std::invalid_argument("Pass --prompt TEXT or --self-test");
     if (opts.context > SparseAttention::MaxContext || opts.slots < 8 || opts.slots > 256)
@@ -223,6 +301,15 @@ int main(int argc, char** argv) try {
         plain.Step(tokenizer.im_start_id(), &warm);
         generate(plain,tokenizer,chat(tokenizer,prompt,thinking),maxTokens,false,&expected);
     }
+    Checkpoints reference;
+    if (opts.resident && selfTest) {
+        auto base = opts;
+        base.resident = false;
+        ArcDecoder plain(ctx, model, base);
+        ArcDecoder::Logits scores;
+        plain.Step(tokenizer.im_start_id(), &scores);
+        reference = checkpoints(plain, tokenizer);
+    }
     const auto started = Clock::now();
     ArcDecoder decoder(ctx,model,opts);
     std::cerr << "Arc GSQ loaded_s=" << seconds(started) << " slots=" << opts.slots
@@ -232,6 +319,7 @@ int main(int argc, char** argv) try {
     std::cerr << "Warmup complete\n";
     if (serve) worker(decoder,tokenizer);
     else if (selfTest) {
+        if (opts.resident) compare(reference, checkpoints(decoder, tokenizer));
         const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);
         const auto city = generate(decoder,tokenizer,chat(tokenizer,"法国的首都是哪里？只回答城市名。",false),16);
         if (sum.find("42") == std::string::npos || city.find("巴黎") == std::string::npos)

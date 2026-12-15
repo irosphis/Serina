@@ -1,12 +1,13 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..11b12ba3f2175d435fdeb8ac1e291857c7862d34 100644
+index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..23791acb1d17a33f18b4572e94ca6b60151d4613 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -79,12 +79,14 @@ add_library(aurex STATIC
+@@ -79,12 +79,15 @@ add_library(aurex STATIC
      src/kernels/gemm_ext_bf16.cpp
      src/kernels/gemm_int8.cpp
      src/kernels/domain1_ops.cpp
 +    src/kernels/gguf_gemv.cpp
++    src/kernels/gsq_decode.cpp
      src/kernels/domain1_bf16_ops.cpp
      src/kernels/eltwise_ext_ops.cpp
      src/kernels/norm_tensor_ops.cpp
@@ -17,7 +18,7 @@ index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..11b12ba3f2175d435fdeb8ac1e291857
      src/kernels/sdpa_bf16.cpp
      src/kernels/quant_int4_nf4.cpp
      src/kernels/quant_nf4_gemm.cpp
-@@ -208,6 +210,10 @@ if(AUREX_BUILD_TESTS)
+@@ -208,6 +211,10 @@ if(AUREX_BUILD_TESTS)
      target_link_libraries(test_fp16 PRIVATE Aurex::aurex)
      add_test(NAME aurex_fp16_tests COMMAND test_fp16)
  
@@ -30,10 +31,10 @@ index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..11b12ba3f2175d435fdeb8ac1e291857
      add_test(NAME moe_quant_tests COMMAND test_moe_quant)
 diff --git a/include/aurex/ops_gguf.hpp b/include/aurex/ops_gguf.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..a05142c58d1a7153d526d211a30d9e5b0b6e45b7
+index 0000000000000000000000000000000000000000..cb541f5e71352e70fe861a94b3ef460ac5204181
 --- /dev/null
 +++ b/include/aurex/ops_gguf.hpp
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,19 @@
 +#pragma once
 +
 +#include "aurex/context.hpp"
@@ -48,13 +49,84 @@ index 0000000000000000000000000000000000000000..a05142c58d1a7153d526d211a30d9e5b
 +void append_gguf_gemv_l0(Context& ctx, ze_command_list_handle_t list, GgufType type,
 +                         const uint8_t* packed, const float* x, float* y,
 +                         int rows, int cols, size_t stride, int batch = 1);
++// Row-major byte codes followed by FP32 scales for each contiguous group of width elements.
++// The codes and input vector are aligned to 8 and 32 bytes respectively.
++void append_split_gemv_l0(Context& ctx, ze_command_list_handle_t list, const int8_t* data, const float* x, float* y,
++                          int rows, int cols, int width, int batch);
 +} // namespace aurex
+diff --git a/include/aurex/ops_gsq.hpp b/include/aurex/ops_gsq.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3594d7ec84c116bba58b47b6eacf79c09714416d
+--- /dev/null
++++ b/include/aurex/ops_gsq.hpp
+@@ -0,0 +1,61 @@
++#pragma once
++#include "aurex/context.hpp"
++
++namespace aurex::gsq {
++
++// Single-sequence, four-stream Qwen4-35B geometry. All pointers passed to
++// append functions reference fixed device allocations owned by the caller.
++constexpr int DenseRows = 2051, Capacity = 32768;
++struct Input {
++    int position;
++    float embedding[2048], ngram[2048], cosine[32], sine[32], poolCosine[32], poolSine[32];
++};
++struct History {
++    float state[32 * 128 * 128], conv[3 * 8192];
++};
++struct KvRow {
++    int8_t k[512], v[512];
++    float ks[2], vs[2];
++};
++struct IndexKey {
++    int8_t code[128];
++    float scale;
++};
++struct KV {
++    KvRow rows[Capacity];
++    IndexKey index[Capacity / 4];
++    float ring[4][128];
++};
++constexpr int Parts = 16;
++struct Scratch {
++    float wide[8192], x[2048], norm[8192], lo[260], up[8192], inject[4], result[2048];
++    float projection[12288], ba[64], qkv[8192], intermediate[4096], q[4096];
++    float rank[Capacity / 4], iq[512];
++    int selected[512];
++    float partial[16][Parts][256], maximum[16][Parts], sum[16][Parts];
++    float logits[16][DenseRows], keys[8192], values[2048], ple[8192];
++};
++struct Route {
++    uint64_t gu[9], down[9];
++    float weights[9];
++    alignas(64) float input[2048];
++};
++struct List {
++    Context& ctx;
++    ze_command_list_handle_t cmd;
++    Scratch* s;
++    const Input* in;
++    void embed() const;
++    void greedy(const float* scores, float* maxima, int* ids) const;
++    void norm(const float* gamma) const;
++    void activate() const;
++    void mix() const;
++    void add() const;
++    void ple(const float* key_norm, const float* query_norm, const float* conv_norm, const float* filter,
++             float* history) const;
++    void delta(const float* filter, const float* a, const float* dt, const float* gamma, History* history) const;
++    void attention(const float* q_norm, const float* k_norm, const float* iq_norm, const float* ik_norm,
++                   KV* cache) const;
++    void route(const float* logits, Route* route, int stride, int gate_bytes, int shared_gate_bytes) const;
++};
++} // namespace aurex::gsq
 diff --git a/include/aurex/ops_iq.hpp b/include/aurex/ops_iq.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..6bf36c291a91cb6198438d411545be3f85bd7dcf
+index 0000000000000000000000000000000000000000..ad7a0f177becb8feb2bad7c4caef14eba62c80a0
 --- /dev/null
 +++ b/include/aurex/ops_iq.hpp
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,56 @@
 +#pragma once
 +
 +#include "aurex/context.hpp"
@@ -75,16 +147,25 @@ index 0000000000000000000000000000000000000000..6bf36c291a91cb6198438d411545be3f
 +// offsets[g] is a device-side byte offset in the packed arena. The caller
 +// validates its range against the allocation when updating the slot table.
 +// M = 1 or a multiple of 8. N and K are multiples of 8 and 256 respectively.
-+struct IqProduct {
++template <class T> struct IqProductView {
 +    const uint8_t* arena;
 +    const uint64_t* offsets;
 +    const IqCodebooks* tables;
-+    const bf16* x;
++    const T* x;
 +    float* out;
 +    int groups, m, n, k;
 +    int input_stride;  // elements between groups
 +    IqType type;
 +};
++
++using IqProduct = IqProductView<bf16>;
++using IqRowProduct = IqProductView<float>;
++
++// Single-token projections use FP32 activations and decoded values, so that
++// rounding at the expert boundary does not perturb the next router.
++void append_iq_row_l0(Context& ctx, ze_command_list_handle_t list, const IqRowProduct& op);
++void append_iq_swiglu_l0(Context& ctx, ze_command_list_handle_t list, const float* gate_up, float* hidden,
++                         int groups, int width);
 +
 +void iq_xmx(Context& ctx, const IqProduct& op);
 +void append_iq_xmx_l0(Context& ctx, ze_command_list_handle_t list, const IqProduct& op);
@@ -104,12 +185,13 @@ index 0000000000000000000000000000000000000000..6bf36c291a91cb6198438d411545be3f
 +} // namespace aurex
 diff --git a/src/kernels/gguf_gemv.cpp b/src/kernels/gguf_gemv.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..eea67e7152fb339598bfefb29825f68d99df4576
+index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb351165c449
 --- /dev/null
 +++ b/src/kernels/gguf_gemv.cpp
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,283 @@
 +// On-disk formats from GGML b13304. See third_party/ggml/LICENSE.
 +#include "aurex/ops_gguf.hpp"
++#include <sycl/ext/intel/esimd.hpp>
 +#include "internal/kernel_registry.hpp"
 +#include <sycl/ext/oneapi/group_local_memory.hpp>
 +
@@ -159,7 +241,65 @@ index 0000000000000000000000000000000000000000..eea67e7152fb339598bfefb29825f68d
 +    }
 +}
 +
-+constexpr int Threads = 128;
++namespace ev = sycl::ext::intel::esimd;
++template <bool Five> struct KVec {
++    const uint8_t* w;
++    const float* x;
++    float* y;
++    int cols;
++    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
++        const int row = it.get_global_linear_id();
++        ev::simd<float, 32> acc = 0;
++        constexpr ev::properties wp{ev::alignment<16>, ev::cache_hint_L1<ev::cache_hint::streaming>,
++                                    ev::cache_hint_L2<ev::cache_hint::uncached>};
++        constexpr ev::properties xp{ev::alignment<16>, ev::cache_hint_L1<ev::cache_hint::cached>,
++                                    ev::cache_hint_L2<ev::cache_hint::cached>};
++        const uint8_t* p = w + size_t(row) * (cols / 256) * (Five ? 176 : 144);
++        for (int k = 0; k < cols; k += 256, p += (Five ? 176 : 144)) {
++            ev::simd<uint8_t, 16> scales = ev::block_load<uint8_t, 16>(p, wp);
++            ev::simd<sycl::half, 8> fp = scales.template bit_cast_view<sycl::half>().read();
++            float d = float(sycl::half(fp[0])), dm = float(sycl::half(fp[1]));
++            ev::simd<uint8_t, 32> hi = 0;
++            if constexpr (Five) hi = ev::block_load<uint8_t, 32>(p + 16, wp);
++            ev::simd<uint8_t, 128> lo = ev::block_load<uint8_t, 128>(p + (Five ? 48 : 16), wp);
++#pragma unroll
++            for (int g = 0; g < 8; g++) {
++                int scale = g < 4 ? scales[4 + g] & 63 : (scales[8 + g] & 15) | ((scales[g] >> 6) << 4);
++                int bias = g < 4 ? scales[8 + g] & 63 : (scales[8 + g] >> 4) | ((scales[4 + g] >> 6) << 4);
++                auto v = ev::block_load<float, 32>(x + k + 32 * g, xp);
++                ev::simd<uint8_t, 32> code = (lo.template select<32, 1>(g / 2 * 32).read() >> ((g & 1) * 4)) & 15;
++                if constexpr (Five) code |= ((hi >> g) & 1) << 4;
++                acc += (ev::convert<float>(code) * (scale * d) - bias * dm) * v;
++            }
++        }
++        y[row] = ev::reduce<float>(acc, std::plus<>());
++    }
++};
++template <bool Five>
++void kvec(Context& ctx, ze_command_list_handle_t list, const uint8_t* data, const float* x, float* y, int rows,
++          int cols) {
++    using K = KVec<Five>;
++    const int wg = rows % 16 == 0 ? 16 : 1;
++    if (!list) {
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(rows, wg), K{data, x, y, cols});
++        return;
++    }
++    const char* key = Five ? "kvec5" : "kvec4";
++    auto& entry = ctx.kernel_registry().get_or_load<K>(ctx, key, 4);
++    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(std::string(key) + " spill");
++    auto k = entry.ze_kernel;
++    uint32_t idx = 0;
++    auto set = [&](auto v) { ze_check(zeKernelSetArgumentValue(k, idx++, sizeof(v), &v), key); };
++    set(data);
++    set(x);
++    set(y);
++    set(cols);
++    ze_check(zeKernelSetGroupSize(k, wg, 1, 1), key);
++    ze_group_count_t grid{uint32_t(rows / wg), 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(list, k, &grid, nullptr, 0, nullptr), key);
++}
++
++constexpr int Threads = 64;
 +template<GgufType T, int Batch> struct Gemv {
 +    const uint8_t* weights;
 +    const float* x;
@@ -184,7 +324,7 @@ index 0000000000000000000000000000000000000000..eea67e7152fb339598bfefb29825f68d
 +            const float sub = sycl::reduce_over_group(sg, sum[b], sycl::plus<float>{});
 +            if (sg.leader()) (*partial)[b*(Threads/16)+sg.get_group_linear_id()] = sub;
 +        }
-+        sycl::group_barrier(item.get_group());
++        item.barrier(sycl::access::fence_space::local_space);
 +        if (lid == 0) {
 +            #pragma unroll
 +            for (int b = 0; b < Batch; ++b) {
@@ -203,6 +343,12 @@ index 0000000000000000000000000000000000000000..eea67e7152fb339598bfefb29825f68d
 +    constexpr int width = T == GgufType::BF16 ? 1 : (T == GgufType::Q8_0 ? 32 : 256);
 +    if (cols%width || stride != size_t(cols/width)*block_bytes<T>())
 +        throw AurexException("Invalid GGUF block stride");
++    if constexpr (T == GgufType::Q4_K || T == GgufType::Q5_K) {
++        // ESIMD block loads require aligned inputs. Non-aligned views still
++        // use the generic byte decoder below.
++        if ((reinterpret_cast<uintptr_t>(data) | reinterpret_cast<uintptr_t>(x)) % 16 == 0)
++            return kvec<T == GgufType::Q5_K>(ctx, list, data, x, y, rows, cols);
++    }
 +    if (!list) {
 +        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(size_t(rows)*Threads, Threads),
 +                                       Gemv<T,Batch>{data,x,y,cols,stride});
@@ -241,18 +387,623 @@ index 0000000000000000000000000000000000000000..eea67e7152fb339598bfefb29825f68d
 +    }
 +    throw AurexException("Unsupported GGUF projection");
 +}
++namespace {
++template <int Width, int Batch, int Wg = 16> struct Split {
++    const int8_t* weights;
++    const float* scales;
++    const float* x;
++    float* y;
++    int k;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
++        const int r = it.get_global_linear_id() / Wg, lane = it.get_global_linear_id() % Wg;
++        float acc[Batch] = {};
++        for (int t = lane * 8; t < k; t += Wg * 8) {
++            const float scale = scales[(r * k + t) / Width];
++            sycl::vec<int8_t, 8> w;
++            w.load(0, weights + r * k + t);
++#pragma unroll
++            for (int b = 0; b < Batch; ++b) {
++                sycl::vec<float, 8> v;
++                v.load(0, x + b * k + t);
++                float dot = 0;
++#pragma unroll
++                for (int j = 0; j < 8; ++j) dot += float(w[j]) * v[j];
++                acc[b] += dot * scale;
++            }
++        }
++        auto sg = it.get_sub_group();
++#pragma unroll
++        for (int b = 0; b < Batch; ++b) {
++            float value = sycl::reduce_over_group(sg, acc[b], sycl::plus<float>{});
++            if constexpr (Wg == 16) {
++                if (sg.leader()) y[r + b * (it.get_global_range(0) / Wg)] = value;
++            } else {
++                static_assert(Batch == 1);
++                auto vals = sycl::ext::oneapi::group_local_memory_for_overwrite<float[Wg / 16]>(it.get_group());
++                if (sg.leader()) (*vals)[sg.get_group_linear_id()] = value;
++                it.barrier(sycl::access::fence_space::local_space);
++                if (!lane) {
++                    float total = 0;
++#pragma unroll
++                    for (int i = 0; i < Wg / 16; ++i) total += (*vals)[i];
++                    y[r] = total;
++                }
++            }
++        }
++    }
++};
++
++template <int Width, int Batch, int Wg = 16>
++void split(Context& ctx, ze_command_list_handle_t list, const int8_t* data, const float* x, float* y, int rows,
++           int cols) {
++    using K = Split<Width, Batch, Wg>;
++    auto* scales = reinterpret_cast<const float*>(data + size_t(rows) * cols);
++    const int wg = Wg == 16 && rows % 4 == 0 ? 64 : Wg;
++    if (!list) {
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(size_t(rows) * Wg, wg), K{data, scales, x, y, cols});
++        return;
++    }
++    auto key = "split_" + std::to_string(Width) + "_" + std::to_string(Batch) + "_" + std::to_string(Wg);
++    auto& entry = ctx.kernel_registry().get_or_load<K>(ctx, key, 5);
++    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " spill");
++    auto k = entry.ze_kernel;
++    uint32_t idx = 0;
++    auto set = [&](auto v) { ze_check(zeKernelSetArgumentValue(k, idx++, sizeof(v), &v), key.c_str()); };
++    set(data);
++    set(scales);
++    set(x);
++    set(y);
++    set(cols);
++    ze_check(zeKernelSetGroupSize(k, wg, 1, 1), key.c_str());
++    ze_group_count_t grid{uint32_t(rows * Wg / wg), 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(list, k, &grid, nullptr, 0, nullptr), key.c_str());
++}
++} // namespace
++void append_split_gemv_l0(Context& ctx, ze_command_list_handle_t list, const int8_t* data, const float* x, float* y,
++                          int rows, int cols, int width, int batch) {
++    if (!data || !x || !y || rows <= 0 || cols <= 0 || cols % 256 || int64_t(rows) * cols > 2147483647 ||
++        reinterpret_cast<uintptr_t>(data) % 8 || reinterpret_cast<uintptr_t>(x) % 32)
++        throw AurexException("Invalid split projection");
++    if (width == 32 && batch == 1 && cols == 8192) return split<32, 1, 256>(ctx, list, data, x, y, rows, cols);
++    if (width == 32 && batch == 1) return split<32, 1>(ctx, list, data, x, y, rows, cols);
++    if (width == 16 && batch == 1) return split<16, 1>(ctx, list, data, x, y, rows, cols);
++    if (width == 16 && batch == 2) return split<16, 2>(ctx, list, data, x, y, rows, cols);
++    throw AurexException("Unsupported split projection");
++}
++
 +} // namespace aurex
+diff --git a/src/kernels/gsq_decode.cpp b/src/kernels/gsq_decode.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2da81ddfd
+--- /dev/null
++++ b/src/kernels/gsq_decode.cpp
+@@ -0,0 +1,516 @@
++#include <limits>
++#include "aurex/ops_gsq.hpp"
++#include "internal/kernel_registry.hpp"
++#include <sycl/ext/oneapi/group_local_memory.hpp>
++
++namespace aurex::gsq {
++namespace {
++using It = sycl::nd_item<1>;
++using namespace sycl;
++constexpr float eps = 1.e-6f;
++inline float sigmoid(float v) { return 1.f / (1.f + sycl::exp(-v)); }
++inline float silu(float v) { return v * sigmoid(v); }
++
++template <class Kernel, class... Args>
++void append(const List& l, const char* key, int groups, int threads, Args... args) {
++    if (!l.cmd) {
++        l.ctx.sycl_queue().parallel_for(nd_range<1>(groups * threads, threads), Kernel{args...});
++        return;
++    }
++    auto& entry = l.ctx.kernel_registry().get_or_load<Kernel>(l.ctx, key, sizeof...(args));
++    if (entry.spill_mem_size || entry.private_mem_size)
++        throw AurexException(std::string(key) + " spill");
++    auto k = entry.ze_kernel;
++    uint32_t index = 0;
++    auto set = [&](auto v) { ze_check(zeKernelSetArgumentValue(k, index++, sizeof(v), &v), key); };
++    (set(args), ...);
++    ze_check(zeKernelSetGroupSize(k, threads, 1, 1), key);
++    ze_group_count_t grid{uint32_t(groups), 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(l.cmd, k, &grid, nullptr, 0, nullptr), key);
++    ze_check(zeCommandListAppendBarrier(l.cmd, nullptr, 0, nullptr), key);
++}
++
++// Warp-sized partials and a separate SLM phase avoid hidden L0 SLM arguments.
++template <class Op> inline float reduce(It it, float v, Op op, float identity) {
++    auto sg = it.get_sub_group();
++    auto slm = ext::oneapi::group_local_memory_for_overwrite<float[16]>(it.get_group());
++    const float x = reduce_over_group(sg, v, op);
++    if (sg.leader())
++        (*slm)[sg.get_group_linear_id()] = x;
++    it.barrier(access::fence_space::local_space);
++    const int lane = sg.get_local_linear_id();
++    const auto result = reduce_over_group(sg, lane < sg.get_group_linear_range() ? (*slm)[lane] : identity, op);
++    it.barrier(access::fence_space::local_space);
++    return result;
++}
++inline float sum(It it, float x) { return reduce(it, x, plus<float>{}, 0.f); }
++inline float peak(It it, float x) {
++    return reduce(it, x, maximum<float>{}, -std::numeric_limits<float>::infinity());
++}
++inline float rms(It it, const float* x) {
++    float squares = 0;
++    for (int i = it.get_local_linear_id(); i < 2048; i += 256)
++        squares += x[i] * x[i];
++    return sycl::rsqrt(sum(it, squares) / 2048 + eps);
++}
++struct Embed {
++    Scratch* s;
++    const Input* in;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        s->wide[i] = in->embedding[i % 2048];
++    }
++};
++struct Norm {
++    Scratch* s;
++    const float* gamma;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        const int base = it.get_group_linear_id() * 2048;
++        float w = rms(it, s->wide + base);
++        for (int i = base + it.get_local_linear_id(); i < base + 2048; i += 256)
++            s->norm[i] = s->wide[i] * (w * gamma[i]);
++    }
++};
++struct Activate {
++    Scratch* s;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        s->lo[i] = silu(0.25f * s->lo[i]);
++        if (i < 4)
++            s->inject[i] = 2.f * sigmoid(0.25f * s->lo[256 + i]);
++    }
++};
++struct Mix {
++    Scratch* s;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        float x = 0;
++#pragma unroll
++        for (int j = i; j < 8192; j += 2048)
++            x += s->norm[j] * sigmoid(s->up[j]);
++        s->x[i] = 0.25f * x;
++    }
++};
++struct Add {
++    Scratch* s;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        s->wide[i] += s->inject[i / 2048] * s->result[i % 2048];
++    }
++};
++struct PleGate {
++    Scratch* s;
++    const float *kn, *qn, *cn;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int b = it.get_group_linear_id() * 2048;
++        float k = rms(it, s->keys + b), q = rms(it, s->wide + b);
++        float score = 0, sq = 0;
++        for (int i = b + it.get_local_linear_id(); i < b + 2048; i += 256) {
++            score += (s->keys[i] * (k * kn[i])) * (s->wide[i] * (q * qn[i]));
++            float v = s->values[i % 2048];
++            sq += v * v;
++        }
++        score = sum(it, score) * 0.02209708691f;
++        float gate =
++            sigmoid(score == 0 ? 0 : sycl::copysign(sycl::sqrt(sycl::fmax(sycl::fabs(score), eps)), score));
++        float scale = sycl::rsqrt(sum(it, sq) * gate * gate / 2048 + eps);
++        for (int i = b + it.get_local_linear_id(); i < b + 2048; i += 256) {
++            float x = gate * s->values[i % 2048];
++            s->ple[i] = x;
++            s->norm[i] = x * (scale * cn[i]);
++        }
++    }
++};
++template <int D> inline float conv(int pos, int i, float v, const float* w, float* history) {
++    float z = 0.f;
++#pragma unroll
++    for (int j = 0; j < 3; ++j)
++        z += w[4 * i + j] * history[((pos + j * D) % (3 * D)) * 8192 + i];
++    z += v * w[4 * i + 3];
++    history[(pos % (3 * D)) * 8192 + i] = v;
++    return silu(z);
++}
++struct PleAdd {
++    Scratch* s;
++    const Input* in;
++    const float* w;
++    float* history;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        s->wide[i] += s->ple[i] + conv<3>(in->position, i, s->norm[i], w, history);
++    }
++};
++struct Conv {
++    Scratch* s;
++    const Input* in;
++    const float* w;
++    History* h;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        float v = conv<1>(in->position, i, s->projection[i], w, h->conv);
++        if (i < 4096)
++            v *= sycl::rsqrt(sum(it, v * v) + eps);
++        s->qkv[i] = v;
++    }
++};
++struct Recur {
++    Scratch* s;
++    const float *a, *dt;
++    History* h;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int r = it.get_global_linear_id() / 16;
++        int head = r / 128, lane = it.get_local_linear_id() % 16;
++        auto sg = it.get_sub_group();
++        const float* q = s->qkv + 128 * (head % 16);
++        const float* k = q + 2048;
++        const float b = sigmoid(s->ba[head]);
++        const float t = s->ba[head + 32] + dt[head];
++        const float decay = sycl::exp(a[head] * (t > 20 ? t : sycl::log1p(sycl::exp(t))));
++        float* row = h->state + 128 * r;
++        float dot = 0, x = 0;
++#pragma unroll
++        for (int j = 0; j < 8; ++j)
++            dot += row[lane + 16 * j] * k[lane + 16 * j];
++        float delta = (s->qkv[4096 + r] - decay * reduce_over_group(sg, dot, plus<float>{})) * b;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            int i = lane + 16 * j;
++            row[i] = decay * row[i] + delta * k[i];
++            x += row[i] * q[i];
++        }
++        x = reduce_over_group(sg, x, plus<float>{});
++        if (!lane)
++            s->intermediate[r] = x * 0.08838834765f;
++    }
++};
++struct DeltaNorm {
++    Scratch* s;
++    const float* gamma;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int i = it.get_global_linear_id();
++        float x = s->intermediate[i];
++        float norm = sycl::rsqrt(sum(it, x * x) / 128 + eps);
++        s->intermediate[i] = x * (norm * gamma[i % 128]) * sigmoid(s->projection[8192 + i]);
++    }
++};
++struct Prepare {
++    Scratch* s;
++    const Input* in;
++    const float *qn, *kn;
++    KV* cache;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        const int head = it.get_group_linear_id(), lane = it.get_local_linear_id(), pos = in->position;
++        bool query = head < 16;
++        const float* src = query ? s->projection + head * 512 : s->keys + (head - 16) * 256;
++        const float* norm = query ? qn : kn;
++        float v = src[lane];
++        float r = sycl::rsqrt(sum(it, v * v) / 256 + eps);
++        v *= norm[lane] * r;
++        if (!query) {
++            int j = (head - 16) * 256 + lane;
++            if (j < 128)
++                cache->ring[pos % 4][j] = s->lo[j];
++        }
++        if (lane < 64) {
++            float other = src[lane ^ 32] * (norm[lane ^ 32] * r);
++            v = v * in->cosine[lane % 32] + (lane < 32 ? -other : other) * in->sine[lane % 32];
++        }
++        if (query)
++            s->q[head * 256 + lane] = v;
++        else {
++            int j = (head - 16) * 256 + lane;
++            float y = s->values[j], kmax = peak(it, sycl::fabs(v)), vmax = peak(it, sycl::fabs(y));
++            auto& row = cache->rows[pos];
++            row.k[j] = kmax > 1.e-30f ? int8_t(sycl::rint(v * (127.f / kmax))) : 0;
++            row.v[j] = vmax > 1.e-30f ? int8_t(sycl::rint(y * (127.f / vmax))) : 0;
++            if (!lane) {
++                row.ks[head - 16] = kmax / 127.f;
++                row.vs[head - 16] = vmax / 127.f;
++            }
++        }
++    }
++};
++// Each index key covers four rows. Normalize the pooled key before using the
++// rotary position of the first row. Only complete pools participate in top-k.
++struct Index {
++    Scratch* s;
++    const Input* in;
++    const float *qn, *kn;
++    KV* cache;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        const int h = it.get_group_linear_id(), i = it.get_local_linear_id(), pos = in->position;
++        const bool key = h == 4;
++        if (key ? pos % 4 != 3 : pos < DenseRows)
++            return;
++        auto v = ext::oneapi::group_local_memory_for_overwrite<float[128]>(it.get_group());
++        float x = 0;
++        if (key) {
++            for (int j = 0; j < 4; ++j)
++                x += cache->ring[j][i];
++            x *= 0.25f;
++        } else
++            x = s->iq[128 * h + i];
++        x *= (key ? kn : qn)[i] * sycl::rsqrt(sum(it, x * x) / 128 + eps);
++        (*v)[i] = x;
++        it.barrier(access::fence_space::local_space);
++        if (i < 64) {
++            float y = (*v)[i ^ 32];
++            x = x * (key ? in->poolCosine : in->cosine)[i % 32] +
++                (i < 32 ? -y : y) * (key ? in->poolSine : in->sine)[i % 32];
++        }
++        if (key) {
++            auto& k = cache->index[pos / 4];
++            const float mx = peak(it, sycl::fabs(x));
++            k.code[i] = mx > 1.e-30f ? int8_t(sycl::rint(x * (127.f / mx))) : 0;
++            if (!i)
++                k.scale = mx / 127.f;
++        } else
++            s->iq[h * 128 + i] = x;
++    }
++};
++struct Rank {
++    Scratch* s;
++    const Input* in;
++    const KV* cache;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        if (in->position < DenseRows)
++            return;
++        const int count = (in->position + 1) / 4;
++        auto sg = it.get_sub_group();
++        int lane = sg.get_local_linear_id();
++        for (int j = it.get_global_linear_id() / 16; j < count; j += 1024) {
++            const auto& row = cache->index[j];
++            float acc[4] = {};
++#pragma unroll
++            for (int i = 0; i < 128; i += 16) {
++                const float v = row.code[i + lane];
++#pragma unroll
++                for (int h = 0; h < 4; ++h)
++                    acc[h] += v * s->iq[128 * h + i + lane];
++            }
++            float score = 0;
++#pragma unroll
++            for (int h = 0; h < 4; ++h)
++                score += sycl::fmax(0.f, reduce_over_group(sg, acc[h], plus<float>{}) * row.scale);
++            if (!lane)
++                s->rank[j] = score;
++        }
++    }
++};
++// Non-negative scores sort like unsigned IEEE-754 bits. Find the exact
++// threshold, then compact in chronological order with earlier ties first.
++struct Select {
++    Scratch* s;
++    const Input* in;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        const int pos = in->position, lane = it.get_local_linear_id();
++        if (pos < DenseRows)
++            return;
++        const int count = (pos + 1) / 4, span = (count + 255) / 256;
++        unsigned threshold = 0;
++        for (int bit = 30; bit >= 0; --bit) {
++            unsigned test = threshold | (1u << bit);
++            int n = 0;
++            for (int i = lane; i < count; i += 256)
++                n += sycl::bit_cast<unsigned>(s->rank[i]) >= test;
++            if (sum(it, float(n)) >= 512.f)
++                threshold = test;
++        }
++        const float cut = sycl::bit_cast<float>(threshold);
++        const int first = lane * span, end = sycl::min(first + span, count);
++        int higher = 0, equal = 0;
++        for (int i = first; i < end; ++i) {
++            higher += s->rank[i] > cut;
++            equal += s->rank[i] == cut;
++        }
++        const int budget = 512 - int(sum(it, float(higher)));
++        const int before = exclusive_scan_over_group(it.get_group(), equal, plus<int>{});
++        const int take = sycl::max(0, sycl::min(budget - before, equal));
++        int dst = exclusive_scan_over_group(it.get_group(), higher + take, plus<int>{});
++        int ties = 0;
++        for (int i = first; i < end; ++i) {
++            if (s->rank[i] > cut || (s->rank[i] == cut && ties++ < take))
++                s->selected[dst++] = i;
++        }
++    }
++};
++inline int used(int pos) { return pos < DenseRows ? pos + 1 : 2048 + (pos + 1) % 4; }
++inline int row_id(const Scratch* s, int pos, int j) {
++    if (pos < DenseRows)
++        return j;
++    if (j >= 2048)
++        return ((pos + 1) / 4) * 4 + j - 2048;
++    return s->selected[j / 4] * 4 + j % 4;
++}
++struct Score {
++    Scratch* s;
++    const Input* in;
++    const KV* cache;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int h = it.get_group_linear_id() % 16;
++        auto sg = it.get_sub_group();
++        int lane = sg.get_local_linear_id();
++        for (int j = it.get_group_linear_id() / 16 * 8 + sg.get_group_linear_id(); j < used(in->position);
++             j += 128) {
++            const auto& row = cache->rows[row_id(s, in->position, j)];
++            float dot = 0;
++#pragma unroll
++            for (int k = 0; k < 256; k += 16)
++                dot += s->q[h * 256 + k + lane] * row.k[h / 8 * 256 + k + lane];
++            dot = reduce_over_group(sg, dot, plus<float>{});
++            if (!lane)
++                s->logits[h][j] = dot * (row.ks[h / 8] / 16);
++        }
++    }
++};
++struct Partial {
++    Scratch* s;
++    const Input* in;
++    const KV* cache;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        constexpr int tile = (DenseRows + Parts - 1) / Parts;
++        auto weights = ext::oneapi::group_local_memory_for_overwrite<float[tile]>(it.get_group());
++        const int h = it.get_group_linear_id() / Parts, part = it.get_group_linear_id() % Parts;
++        const int lane = it.get_local_linear_id(), end = used(in->position);
++        const int span = (end + Parts - 1) / Parts, first = part * span;
++        const int count = sycl::max(0, sycl::min(end - first, span));
++        float x = lane < count ? s->logits[h][first + lane] : -std::numeric_limits<float>::infinity();
++        const float mx = peak(it, x);
++        const float w = lane < count ? sycl::exp(x - mx) : 0.f;
++        auto rows = ext::oneapi::group_local_memory_for_overwrite<int[tile]>(it.get_group());
++        if (lane < count) {
++            const int id = row_id(s, in->position, first + lane);
++            (*rows)[lane] = id;
++            (*weights)[lane] = w * cache->rows[id].vs[h / 8];
++        }
++        float total = sum(it, w);
++        if (!lane) {
++            s->maximum[h][part] = mx;
++            s->sum[h][part] = total;
++        }
++        it.barrier(access::fence_space::local_space);
++        float y = 0;
++        for (int i = 0; i < count; ++i)
++            y += (*weights)[i] * cache->rows[(*rows)[i]].v[h / 8 * 256 + lane];
++        s->partial[h][part][lane] = y;
++    }
++};
++struct Combine {
++    Scratch* s;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int h = it.get_group_linear_id(), lane = it.get_local_linear_id();
++        auto sg = it.get_sub_group();
++        int p = sg.get_local_linear_id();
++        float top = s->maximum[h][p];
++        float mx = reduce_over_group(sg, top, maximum<float>{});
++        float scale = sycl::exp(top - mx);
++        float total = reduce_over_group(sg, s->sum[h][p] * scale, plus<float>{});
++        float y = 0;
++#pragma unroll
++        for (int i = 0; i < Parts; ++i)
++            y += select_from_group(sg, scale, i) * s->partial[h][i][lane];
++        s->intermediate[256 * h + lane] = y / total * sigmoid(s->projection[512 * h + 256 + lane]);
++    }
++};
++template <bool Final> struct Argmax {
++    const float* scores;
++    float* maxima;
++    int* ids;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        const int g = it.get_group_linear_id();
++        const int lane = it.get_local_linear_id();
++        float best = -std::numeric_limits<float>::infinity();
++        int id = -1;
++        if constexpr (Final) {
++            best = scores[lane];
++            id = ids[lane];
++        } else {
++            for (int i = g * 256 + lane; i < 248320; i += 65536) {
++                float x = scores[i];
++                if (!sycl::isfinite(x))
++                    x = std::numeric_limits<float>::infinity();
++                if (x > best) {
++                    best = x;
++                    id = i;
++                }
++            }
++        }
++        const float mx = peak(it, best);
++        const int winner = -int(peak(it, best == mx ? -float(id) : -248320.f));
++        if (!lane) {
++            if constexpr (Final) {
++                maxima[0] = mx;
++                ids[0] = sycl::isfinite(mx) ? winner : -1;
++            } else {
++                maxima[g] = mx;
++                ids[g] = winner;
++            }
++        }
++    }
++};
++struct Router {
++    Scratch* s;
++    const float* logits;
++    Route* route;
++    int stride, gate, shared;
++    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        int lane = it.get_local_linear_id();
++        for (int i = lane; i < 2048; i += 256)
++            route->input[i] = s->x[i];
++        float score = logits[lane], top = 0, total = 0;
++        for (int i = 0; i < 8; ++i) {
++            float best = peak(it, score);
++            int id = -int(peak(it, best == score ? -float(lane) : -256.f));
++            if (lane == id)
++                score = -std::numeric_limits<float>::infinity();
++            if (!i)
++                top = best;
++            float w = sycl::exp(best - top);
++            total += w;
++            if (!lane) {
++                route->weights[i] = w;
++                route->gu[i] = id * stride;
++                route->down[i] = id * stride + gate;
++            }
++        }
++        if (!lane) {
++            for (int i = 0; i < 8; ++i)
++                route->weights[i] /= total;
++            route->weights[8] = sigmoid(logits[256]);
++            route->gu[8] = stride * 256;
++            route->down[8] = stride * 256 + shared;
++        }
++    }
++};
++} // namespace
++void List::greedy(const float* scores, float* maxima, int* ids) const {
++    append<Argmax<false>>(*this, "gsq_argmax", 256, 256, scores, maxima, ids);
++    append<Argmax<true>>(*this, "gsq_winner", 1, 256, static_cast<const float*>(maxima), maxima, ids);
++}
++void List::embed() const { append<Embed>(*this, "gsq_embed", 32, 256, s, in); }
++void List::norm(const float* g) const { append<Norm>(*this, "gsq_norm", 4, 256, s, g); }
++void List::activate() const { append<Activate>(*this, "gsq_activate", 1, 256, s); }
++void List::mix() const { append<Mix>(*this, "gsq_mix", 16, 128, s); }
++void List::add() const { append<Add>(*this, "gsq_add", 64, 128, s); }
++void List::ple(const float* k, const float* q, const float* c, const float* w, float* h) const {
++    append<PleGate>(*this, "gsq_ple_gate", 4, 256, s, k, q, c);
++    append<PleAdd>(*this, "gsq_ple_add", 64, 128, s, in, w, h);
++}
++void List::delta(const float* w, const float* a, const float* dt, const float* g, History* h) const {
++    append<Conv>(*this, "gsq_conv", 64, 128, s, in, w, h);
++    append<Recur>(*this, "gsq_delta", 512, 128, s, a, dt, h);
++    append<DeltaNorm>(*this, "gsq_delta_norm", 32, 128, s, g);
++}
++void List::attention(const float* q, const float* k, const float* iq, const float* ik, KV* kv) const {
++    append<Prepare>(*this, "gsq_prepare", 18, 256, s, in, q, k, kv);
++    append<Index>(*this, "gsq_index", 5, 128, s, in, iq, ik, kv);
++    append<Rank>(*this, "gsq_rank", 128, 128, s, in, kv);
++    append<Select>(*this, "gsq_select", 1, 256, s, in);
++    append<Score>(*this, "gsq_score", 256, 128, s, in, kv);
++    append<Partial>(*this, "gsq_partial", 16 * Parts, 256, s, in, kv);
++    append<Combine>(*this, "gsq_combine", 16, 256, s);
++}
++void List::route(const float* logits, Route* r, int stride, int gate, int shared) const {
++    append<Router>(*this, "gsq_router", 1, 256, s, logits, r, stride, gate, shared);
++}
++} // namespace aurex::gsq
 diff --git a/src/kernels/iq_xmx.cpp b/src/kernels/iq_xmx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96be314180
+index 0000000000000000000000000000000000000000..364145a1842c1f913bd11f4ec72871bb1f3c3fa7
 --- /dev/null
 +++ b/src/kernels/iq_xmx.cpp
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,359 @@
 +#include "aurex/ops_iq.hpp"
 +#include "internal/kernel_registry.hpp"
 +
 +#include <sycl/ext/oneapi/matrix/matrix.hpp>
-+#include <sycl/ext/oneapi/group_local_memory.hpp>
 +#include <limits>
 +
 +namespace aurex {
@@ -282,11 +1033,11 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +    float scale;
 +    float delta;
 +
-+    template<IqType T> bf16 get(int j) const {
++    template <IqType T, class X = bf16> X get(int j) const {
 +        int v = int8_t(grid >> (j*8));
-+        if constexpr (T == IqType::Q4_K) return bf16(scale * v + delta);
-+        if constexpr (T == IqType::IQ1_M) return bf16(scale * (v + delta));
-+        return bf16(scale * ((signs >> j) & 1 ? -v : v));
++        if constexpr (T == IqType::Q4_K) return X(scale * v + delta);
++        if constexpr (T == IqType::IQ1_M) return X(scale * (v + delta));
++        return X(scale * ((signs >> j) & 1 ? -v : v));
 +    }
 +};
 +
@@ -346,8 +1097,8 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +                                    sycl::access::decorated::yes>(p);
 +}
 +
-+template<IqType T, int Rows>
-+struct IqXmx {
++template <IqType T> struct IqXmx {
++    static constexpr int Rows = 8;
 +    const uint8_t* arena;
 +    const uint64_t* offsets;
 +    const IqCodebooks* tables;
@@ -358,12 +1109,7 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +    [[sycl::reqd_sub_group_size(8)]]
 +    void operator()(sycl::nd_item<1> it) const {
 +        auto sg = it.get_sub_group();
-+        // A single token has too few tiles to occupy DG2. Sixteen subgroups
-+        // consume adjacent pieces of K, then combine their FP32 accumulators.
-+        constexpr int splits = Rows == 1 ? 16 : 1;
-+        const int part = Rows == 1 ? int(sg.get_group_linear_id()) : 0;
-+        const int idx = Rows == 1 ? int(it.get_group_linear_id())*8 + int(sg.get_local_linear_id())
-+                                  : int(it.get_global_linear_id());
++        const int idx = int(it.get_global_linear_id());
 +        const int col = idx % n;
 +        const int tile = idx / n;
 +        const int group = (tile * Rows) / m;
@@ -376,7 +1122,7 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +        mx::joint_matrix<Sg, bf16, mx::use::a, Rows, 16, mx::layout::row_major> a;
 +        mx::joint_matrix<Sg, bf16, mx::use::b, 16, 8, mx::layout::ext_intel_packed> b;
 +        mx::joint_matrix_fill(sg, acc, 0.0f);
-+        for (int i = part*16; i < k; i += 16*splits) {
++        for (int i = 0; i < k; i += 16) {
 +            mx::joint_matrix_load(sg, a, global_ptr(input+i), k);
 +            const uint8_t* block = w + (i/width)*block_size<T>();
 +            const int octet = (i%width)/8;
@@ -390,28 +1136,77 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +            });
 +            mx::joint_matrix_mad(sg, acc, a, b, acc);
 +        }
-+        if constexpr (Rows == 1) {
-+            auto partial = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8*splits]>(it.get_group());
-+            const int lane = int(sg.get_local_linear_id());
-+            mx::joint_matrix_apply(sg, acc, [&](float& v) { (*partial)[8*part+lane] = v; });
-+            sycl::group_barrier(it.get_group());
-+            if (part == 0) {
-+                float sum = 0;
-+                #pragma unroll
-+                for (int j = 0; j < splits; ++j) sum += (*partial)[8*j+lane];
-+                out[idx] = sum;
-+            }
-+        } else {
-+            mx::joint_matrix_store(sg, acc, global_ptr(out + size_t(tile)*Rows*n + start), n, mx::layout::row_major);
-+        }
++        mx::joint_matrix_store(sg, acc, global_ptr(out + size_t(tile) * Rows * n + start), n,
++                               mx::layout::row_major);
 +    }
 +};
 +
-+template<IqType T, int Rows>
-+void submit(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
-+    using Kernel = IqXmx<T, Rows>;
-+    const size_t count = size_t(op.groups) * (op.m / Rows) * op.n * (Rows == 1 ? 16 : 1);
-+    const uint32_t wg = Rows == 1 ? 128 : ((count%64 == 0) ? 64 : 8);
++// Decode one octet per lane. For a single input this avoids splitting K
++// over many small matrix tiles and spilling partial products to SLM.
++template <IqType T, class X> struct IqRow {
++    const uint8_t* arena;
++    const uint64_t* offsets;
++    const IqCodebooks* tables;
++    const X* x;
++    float* out;
++    int n, k, stride;
++    [[sycl::reqd_sub_group_size(16)]]
++    void operator()(sycl::nd_item<1> it) const {
++        const int idx = it.get_group_linear_id();
++        const int g = idx / n, col = idx % n;
++        const X* input = x + size_t(g) * stride;
++        constexpr int width = T == IqType::Q8_0 ? 32 : 256;
++        const auto* w = arena + offsets[g] + size_t(col) * (k / width) * block_size<T>();
++        float dot = 0;
++        for (int i = it.get_local_linear_id() * 8; i < k; i += 128) {
++            const auto* p = w + (i / width) * block_size<T>();
++            auto oct = read_octet<T>(p, *tables, (i % width) / 8);
++            sycl::vec<X, 8> a;
++            a.load(0, input + i);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) dot += float(oct.template get<T, X>(j)) * float(a[j]);
++        }
++        auto sg = it.get_sub_group();
++        dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>{});
++        if (sg.leader()) out[idx] = dot;
++    }
++};
++
++template <IqType T, class X>
++void submit_row(Context& ctx, ze_command_list_handle_t list, const IqProductView<X>& op) {
++    using Kernel = IqRow<T, X>;
++    const uint32_t count = op.groups * op.n;
++    if (!list) {
++        ctx.sycl_queue().parallel_for(
++            sycl::nd_range<1>(size_t(count) * 16, 16),
++            Kernel{op.arena, op.offsets, op.tables, op.x, op.out, op.n, op.k, op.input_stride});
++        return;
++    }
++    const auto key = "iq_row_" + std::to_string(uint32_t(T)) + "_" + std::to_string(sizeof(X));
++    constexpr bool table = T != IqType::Q8_0 && T != IqType::Q4_K;
++    auto& entry = ctx.kernel_registry().get_or_load<Kernel>(ctx, key, table ? 8 : 7);
++    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " spill");
++    auto kernel = entry.ze_kernel;
++    uint32_t idx = 0;
++    auto arg = [&](auto v) { ze_check(zeKernelSetArgumentValue(kernel, idx++, sizeof(v), &v), key.c_str()); };
++    arg(op.arena);
++    arg(op.offsets);
++    if constexpr (table) arg(op.tables);
++    arg(op.x);
++    arg(op.out);
++    arg(op.n);
++    arg(op.k);
++    arg(op.input_stride);
++    ze_check(zeKernelSetGroupSize(kernel, 16, 1, 1), key.c_str());
++    ze_group_count_t groups{count, 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(list, kernel, &groups, nullptr, 0, nullptr), key.c_str());
++}
++
++template <IqType T> void submit_matrix(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++    using Kernel = IqXmx<T>;
++    constexpr int Rows = Kernel::Rows;
++    const size_t count = size_t(op.groups) * (op.m / Rows) * op.n;
++    const uint32_t wg = (count % 64 == 0) ? 64 : 8;
 +    if (!list) {
 +        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(count, wg),
 +            Kernel{op.arena, op.offsets, op.tables, op.x, op.out, op.m, op.n, op.k, op.input_stride});
@@ -436,46 +1231,68 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +    ze_check(zeCommandListAppendLaunchKernel(list, kernel, &groups, nullptr, 0, nullptr), key.c_str());
 +}
 +
-+template<int Rows>
-+void dispatch(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++template <IqType T, class X> void submit(Context& ctx, ze_command_list_handle_t list, const IqProductView<X>& op) {
++    if constexpr (std::is_same_v<X, bf16>)
++        if (op.m != 1) return submit_matrix<T>(ctx, list, op);
++    submit_row<T>(ctx, list, op);
++}
++
++template <class X> void dispatch(Context& ctx, ze_command_list_handle_t list, const IqProductView<X>& op) {
 +    switch (op.type) {
-+        case IqType::Q4_K: return submit<IqType::Q4_K, Rows>(ctx, list, op);
-+        case IqType::Q8_0: return submit<IqType::Q8_0, Rows>(ctx, list, op);
-+        case IqType::IQ1_M: return submit<IqType::IQ1_M, Rows>(ctx, list, op);
-+        case IqType::IQ2_XXS: return submit<IqType::IQ2_XXS, Rows>(ctx, list, op);
-+        case IqType::IQ2_XS: return submit<IqType::IQ2_XS, Rows>(ctx, list, op);
-+        case IqType::IQ2_S: return submit<IqType::IQ2_S, Rows>(ctx, list, op);
-+        case IqType::IQ3_XXS: return submit<IqType::IQ3_XXS, Rows>(ctx, list, op);
-+        case IqType::IQ3_S: return submit<IqType::IQ3_S, Rows>(ctx, list, op);
++    case IqType::Q4_K:
++        return submit<IqType::Q4_K>(ctx, list, op);
++    case IqType::Q8_0:
++        return submit<IqType::Q8_0>(ctx, list, op);
++    case IqType::IQ1_M:
++        return submit<IqType::IQ1_M>(ctx, list, op);
++    case IqType::IQ2_XXS:
++        return submit<IqType::IQ2_XXS>(ctx, list, op);
++    case IqType::IQ2_XS:
++        return submit<IqType::IQ2_XS>(ctx, list, op);
++    case IqType::IQ2_S:
++        return submit<IqType::IQ2_S>(ctx, list, op);
++    case IqType::IQ3_XXS:
++        return submit<IqType::IQ3_XXS>(ctx, list, op);
++    case IqType::IQ3_S:
++        return submit<IqType::IQ3_S>(ctx, list, op);
 +    }
 +    throw AurexException("Unsupported IQ encoding");
 +}
-+} // namespace
-+
-+void append_iq_xmx_l0(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++template <class X> void validate(const IqProductView<X>& op) {
 +    constexpr int limit = std::numeric_limits<int>::max();
 +    if (!op.arena || !op.offsets || !op.tables || !op.x || !op.out || op.groups <= 0 ||
 +        op.n <= 0 || op.n%8 || op.k <= 0 || op.k > limit-256 || op.k%256 || op.m <= 0 || (op.m != 1 && op.m%8) ||
 +        op.m > limit/op.k || op.groups > limit/op.m/op.n ||
 +        (op.input_stride != 0 && op.input_stride < op.m * op.k))
 +        throw AurexException("Invalid IQ XMX arguments");
-+    if (op.m == 1) dispatch<1>(ctx, list, op);
-+    else dispatch<8>(ctx, list, op);
++}
++} // namespace
++
++void append_iq_row_l0(Context& ctx, ze_command_list_handle_t list, const IqRowProduct& op) {
++    validate(op);
++    if (op.m != 1) throw AurexException("Expected a single IQ input row");
++    dispatch(ctx, list, op);
++}
++
++void append_iq_xmx_l0(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++    validate(op);
++    dispatch(ctx, list, op);
 +}
 +
 +void iq_xmx(Context& ctx, const IqProduct& op) {
 +    append_iq_xmx_l0(ctx, nullptr, op);
 +}
 +namespace {
-+struct SwiGlu {
++template <class X> struct SwiGlu {
 +    const float* gate_up;
-+    bf16* hidden;
++    X* hidden;
 +    int width;
++    [[sycl::reqd_sub_group_size(8)]]
 +    void operator()(sycl::nd_item<1> it) const {
 +        const int i = int(it.get_global_linear_id());
 +        const int j = i + (i/width)*width;
 +        const float gate = gate_up[j];
-+        hidden[i] = bf16(gate * gate_up[j+width] / (1.f + sycl::exp(-gate)));
++        hidden[i] = X(gate * gate_up[j + width] / (1.f + sycl::exp(-gate)));
 +    }
 +};
 +
@@ -484,6 +1301,7 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +    const float* weights;
 +    float* output;
 +    int groups, width;
++    [[sycl::reqd_sub_group_size(8)]]
 +    void operator()(sycl::nd_item<1> it) const {
 +        const int i = int(it.get_global_linear_id());
 +        float sum = 0.f;
@@ -523,7 +1341,14 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +                         bf16* hidden, int groups, int width) {
 +    check_groups(groups, width);
 +    if (!gu || !hidden) throw AurexException("Invalid IQ activation buffers");
-+    elementwise(ctx, list, "iq_swiglu", groups*width, SwiGlu{gu, hidden, width}, gu, hidden, width);
++    elementwise(ctx, list, "iq_swiglu", groups * width, SwiGlu<bf16>{gu, hidden, width}, gu, hidden, width);
++}
++
++void append_iq_swiglu_l0(Context& ctx, ze_command_list_handle_t list, const float* gu, float* hidden, int groups,
++                         int width) {
++    check_groups(groups, width);
++    if (!gu || !hidden) throw AurexException("Invalid IQ activation buffers");
++    elementwise(ctx, list, "iq_swiglu_f32", groups * width, SwiGlu<float>{gu, hidden, width}, gu, hidden, width);
 +}
 +
 +void append_iq_merge_l0(Context& ctx, ze_command_list_handle_t list, const float* products,
@@ -536,10 +1361,10 @@ index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96
 +} // namespace aurex
 diff --git a/tests/test_iq_xmx.cpp b/tests/test_iq_xmx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..cdf1b6cab7865db48ce4e650c9bfd4384deae0a9
+index 0000000000000000000000000000000000000000..14a1dec69487084b07120e0e27eaf8429dc1f769
 --- /dev/null
 +++ b/tests/test_iq_xmx.cpp
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,127 @@
 +#include "aurex/ops_iq.hpp"
 +
 +#include <algorithm>
@@ -566,12 +1391,12 @@ index 0000000000000000000000000000000000000000..cdf1b6cab7865db48ce4e650c9bfd438
 +    float multiplier;
 +};
 +
-+void check(Context& ctx, const IqCodebooks* tables, Format f, int m) {
++template <class X> void check(Context& ctx, const IqCodebooks* tables, Format f, int m) {
 +    constexpr int groups = 2, n = 32, k = 512;
 +    const int blocks = f.type == IqType::Q8_0 ? 16 : 2;
 +    auto w = shared<uint8_t>(ctx, groups*n*blocks*f.bytes);
 +    auto offsets = shared<uint64_t>(ctx, groups);
-+    auto x = shared<bf16>(ctx, groups*m*k);
++    auto x = shared<X>(ctx, groups * m * k);
 +    auto y = shared<float>(ctx, groups*m*n);
 +    std::memset(w.get(), 0, groups*n*blocks*f.bytes);
 +    offsets[0] = n*blocks*f.bytes;
@@ -592,20 +1417,26 @@ index 0000000000000000000000000000000000000000..cdf1b6cab7865db48ce4e650c9bfd438
 +            } else std::memcpy(block, &scale, 2);
 +        }
 +    }
-+    for (int i = 0; i < groups*m*k; ++i) x[i] = bf16(((i*37)%29-14)/16.f);
-+    IqProduct op{w.get(), offsets.get(), tables, x.get(), y.get(), groups, m, n, k,
-+                 m == 1 ? 0 : m*k, f.type};
++    for (int i = 0; i < groups * m * k; ++i) x[i] = X(((i * 37) % 29 - 14) / 16.f);
++    IqProductView<X> op{w.get(), offsets.get(),      tables, x.get(), y.get(), groups, m, n,
++                        k,       m == 1 ? 0 : m * k, f.type};
 +    for (bool native : {false, true}) {
 +        std::fill_n(y.get(), groups*m*n, NAN);
 +        if (!native) {
-+            iq_xmx(ctx, op);
++            if constexpr (std::is_same_v<X, float>)
++                append_iq_row_l0(ctx, nullptr, op);
++            else
++                iq_xmx(ctx, op);
 +            ctx.sycl_queue().wait_and_throw();
 +        } else {
 +            ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
 +            desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
 +            ze_command_list_handle_t list{};
 +            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &list), "IQ list");
-+            append_iq_xmx_l0(ctx, list, op);
++            if constexpr (std::is_same_v<X, float>)
++                append_iq_row_l0(ctx, list, op);
++            else
++                append_iq_xmx_l0(ctx, list, op);
 +            ze_check(zeCommandListClose(list), "IQ close");
 +            ctx.execute_command_list(list, true);
 +            ze_check(zeCommandListDestroy(list), "IQ destroy");
@@ -621,7 +1452,7 @@ index 0000000000000000000000000000000000000000..cdf1b6cab7865db48ce4e650c9bfd438
 +                        float grid = float(i % (iq3 ? 4 : 8) + 1);
 +                        if (f.type == IqType::Q8_0) grid = float(i%8 - 4);
 +                        if (f.type == IqType::IQ1_M) grid = i%8 - 4 + 0.125f;
-+                        sum += float(x[g*op.input_stride+r*k+i]) * float(bf16(scale*f.multiplier*grid));
++                        sum += float(x[g * op.input_stride + r * k + i]) * float(X(scale * f.multiplier * grid));
 +                    }
 +                    const float actual = y[(g*m+r)*n+col];
 +                    if (!std::isfinite(actual) || std::abs(actual - sum) > 1.e-4f) {
@@ -649,7 +1480,8 @@ index 0000000000000000000000000000000000000000..cdf1b6cab7865db48ce4e650c9bfd438
 +        {IqType::IQ2_XS,74,0.125f}, {IqType::IQ2_S,82,0.125f},
 +        {IqType::IQ3_XXS,98,0.25f}, {IqType::IQ3_S,110,1}};
 +    for (const auto f : formats) {
-+        for (int m : {1, 8, 16}) check(ctx, tables.get(), f, m);
++        for (int m : {1, 8, 16}) check<bf16>(ctx, tables.get(), f, m);
++        check<float>(ctx, tables.get(), f, 1);
 +    }
 +    bool rejected = false;
 +    try { iq_xmx(ctx, IqProduct{}); } catch (const AurexException&) { rejected = true; }

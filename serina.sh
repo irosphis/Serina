@@ -178,6 +178,7 @@ case "${1:-help}" in
         arc "/serina/native/build/$check_bin" "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
         ;;
     gsq-status) exec python3 -I tools/gsq-switch.py status ;;
+    fast-enable) exec python3 -I tools/gsq-switch.py gsq-fast ;;
     arc-enable) exec python3 -I tools/gsq-switch.py gsq-arc ;;
     gsq-enable) exec python3 -I tools/gsq-switch.py gsq325 ;;
     nf4-enable) exec python3 -I tools/gsq-switch.py nf4 ;;
@@ -196,7 +197,7 @@ case "${1:-help}" in
         python3 -I tools/workload.py "$suite" |
             bash serina.sh chat --stream --stream-chunk 1 --max-new-tokens "$limit" "$@"
         ;;
-    api-test) exec python3 -I tools/check-api.py ;;
+    api-test) shift; exec python3 -I tools/check-api.py "$@" ;;
     api-doctor) shift; exec python3 -I tools/check-phone.py "$@" ;;
     api-key)
         api_secret
@@ -210,12 +211,14 @@ case "${1:-help}" in
         [[ $# == 1 ]] || fail 'API 启动命令不接受附加参数'
         backend=nf4
         [[ ! -f .local/api/backend ]] || backend=$(<.local/api/backend)
-        if [[ $backend == gsq325 || $backend == gsq-arc ]]; then
+        if [[ $backend == gsq325 || $backend == gsq-arc || $backend == gsq-fast ]]; then
             select_gpu
             exec 9>.local/gpu.lock
             flock -n 9 || fail '已有 Serina 进程占用 A770'
             api_secret
-            if [[ $backend == gsq-arc ]]; then
+            if [[ $backend == gsq-fast ]]; then
+                exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --arc-fast
+            elif [[ $backend == gsq-arc ]]; then
                 exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --arc
             fi
             exec .local/gsq-python/bin/python3 -I tools/gsq-api.py
@@ -271,6 +274,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac

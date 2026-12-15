@@ -1,9 +1,17 @@
 """Exercise Serina's local Chat Completions interface without logging the key."""
+import argparse
 import http.client
 import json
 from pathlib import Path
+import runpy
+import statistics
 import time
 
+parser = argparse.ArgumentParser(description=__doc__)
+suite = parser.add_mutually_exclusive_group()
+suite.add_argument("--speed", action="store_true", help="Run the three 384-token Chinese streaming prompts")
+suite.add_argument("--soak", action="store_true", help="Repeat the same three prompts six times")
+args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 key = (root / ".local/api/key").read_text().strip()
 host = "127.0.0.1"
@@ -57,28 +65,48 @@ reply = json.load(chat(turns, max_completion_tokens=context))["choices"][0]["mes
 assert reply["content"].strip(" 。\n") == "南厅", reply
 print("未指定输出上限与按整窗请求的多轮追问通过", flush=True)
 
-t0 = time.monotonic()
-response = chat([{"role": "user", "content": "写一篇八百字以上的中文科普文章，解释潮汐与月球的关系。直接写正文。"}],
-                stream=True, stream_options={"include_usage": True}, max_tokens=192)
-assert response.getheader("Content-Type", "").startswith("text/event-stream")
-first, last, count, done = None, None, 0, False
-pieces = []
-for line in response:
-    if not line.startswith(b"data:"):
-        continue
-    payload = line[5:].strip()
-    if payload == b"[DONE]":
-        done = True
-        break
-    event = json.loads(payload)
-    if event.get("usage"):
-        count = event["usage"]["completion_tokens"]
-    for choice in event.get("choices", []):
-        part = choice["delta"].get("content")
-        if part:
-            pieces.append(part)
-            last = time.monotonic()
-            first = first or last
-response.close()
-assert done and len(pieces) > 1 and "潮汐" in "".join(pieces) and count == 192, (done, len(pieces), count)
-print(f"流式响应通过。首字 {first - t0:.2f} 秒，{count} 词元，约 {(count - 1)/(last - first):.1f} 词元/秒。")
+
+def stream(prompt, limit):
+    t0 = time.monotonic()
+    response = chat([{"role": "user", "content": prompt}], stream=True,
+                    stream_options={"include_usage": True}, max_tokens=limit)
+    assert response.getheader("Content-Type", "").startswith("text/event-stream")
+    first, last, count, done = None, None, 0, False
+    pieces = []
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == b"[DONE]":
+            done = True
+            break
+        event = json.loads(payload)
+        if event.get("usage"):
+            count = event["usage"]["completion_tokens"]
+        for choice in event.get("choices", []):
+            part = choice["delta"].get("content")
+            if part:
+                pieces.append(part)
+                last = time.monotonic()
+                first = first or last
+    response.close()
+    if not (done and len(pieces) > 1 and count == limit and last > first):
+        raise RuntimeError(f"Stream interrupted or short: done={done}, pieces={len(pieces)}, usage={count}")
+    latency, rate = first - t0, (count - 1)/(last - first)
+    print(f"首字 {latency:.3f} 秒，{count} 词元，约 {rate:.2f} 词元/秒", flush=True)
+    return "".join(pieces), latency, rate
+
+
+text, _, _ = stream("写一篇八百字以上的中文科普文章，解释潮汐与月球的关系。直接写正文。", 192)
+assert "潮汐" in text
+if args.speed or args.soak:
+    # Same prompts as the local NF4 test. Each request starts a fresh chat.
+    prompts = list(runpy.run_path(str(root / "tools/workload.py"))["speed"]())
+    prompts = [prompt for prompt in prompts[1:] if prompt != "/clear"]
+    print("开始连续生成", flush=True)
+    results = [stream(prompt, 384) for prompt in prompts * (6 if args.soak else 1)]
+    if args.soak:
+        same = sum(result[0] == results[i % len(prompts)][0] for i, result in enumerate(results))
+        print(f"与首轮相同的回答共 {same}/{len(results)} 段")
+    print(f"{len(results)} 轮，首字中位数 {statistics.median(r[1] for r in results):.3f} 秒，"
+          f"生成中位数 {statistics.median(r[2] for r in results):.2f} 词元/秒")

@@ -218,7 +218,7 @@ def normalize(data):
 def gateway(client, key, native=None):
     public = PUBLIC
     if native:
-        public = dict(PUBLIC, data=[dict(PUBLIC["data"][0], backend="gsq-arc")])
+        public = dict(PUBLIC, data=[dict(PUBLIC["data"][0], backend=native.backend)])
 
     async def prepare(request, response):
         response.headers["Cache-Control"] = "no-store"
@@ -310,8 +310,8 @@ async def context_ready(client):
         return False
 
 
-async def serve_native(key, stop):
-    worker = await gsq_native.Worker.start(CONTEXT)
+async def serve_native(key, stop, resident):
+    worker = await gsq_native.Worker.start(CONTEXT, resident)
     try:
         runner = web.AppRunner(
             gateway(None, key, worker), access_log=None, handler_cancellation=True, shutdown_timeout=3
@@ -319,7 +319,7 @@ async def serve_native(key, stop):
         await runner.setup()
         try:
             await web.TCPSite(runner, loopback, PORT).start()
-            print("Native Arc GSQ, 262144 tokens, host INT8 KV, local only", flush=True)
+            print(f"{worker.backend}, {CONTEXT} tokens, INT8 KV, local only", flush=True)
             report_ready(loopback)
             while not stop.is_set():
                 if worker.child.returncode is not None or worker.child.stdin.is_closing():
@@ -331,7 +331,7 @@ async def serve_native(key, stop):
         await worker.close()
 
 
-async def supervise(native=False):
+async def supervise(native=False, resident=False):
     os.umask(0o077)
     key = os.environ.pop("AILA_SERVER_API_KEY").encode()
     path = weights()
@@ -339,7 +339,7 @@ async def supervise(native=False):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     if native:
-        await serve_native(key, stop)
+        await serve_native(key, stop, resident)
         return
     probe()
     with tempfile.TemporaryDirectory(dir=".local/api") as tmp:
@@ -395,6 +395,8 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--check-arc"]:
         weights()
         gsq_native.check()
+    elif sys.argv[1:] == ["--arc-fast"]:
+        asyncio.run(supervise(native=True, resident=True))
     elif sys.argv[1:] == ["--arc"]:
         asyncio.run(supervise(native=True))
     elif len(sys.argv) == 1:

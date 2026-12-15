@@ -62,6 +62,38 @@ void simple_attention() {
           std::abs(rotated[32] - std::sin(1.f)) < 1e-6 && rotated[64] == 42, "Partial RoPE");
 }
 
+void encoded_handoff() {
+    constexpr size_t prefix = (Cache::Top+1)*Cache::Pool;
+    Cache cache(prefix+1);
+    std::array<int8_t, Cache::Head*Cache::KvHeads> k{}, v{};
+    std::array<int8_t, Cache::Index> index{};
+    const float ks[] = {0.5f, 0.25f}, vs[] = {0.25f, 0.5f};
+    for (size_t i = 0; i < prefix; ++i) {
+        if (i == prefix-Cache::Pool) {
+            // The last complete pool wins the index search. Each KV head
+            // has its own scale and opposite sign in the attention logits.
+            index[80] = 3;
+            k[80] = 2;
+            k[Cache::Head+80] = -4;
+            v[0] = 8;
+            v[Cache::Head] = -6;
+        }
+        cache.AppendEncoded(k.data(), v.data(), ks, vs, index.data(), 0.5f);
+    }
+    cache.Append({}, {}, {}, {});
+    Cache::Queries q{}, y{};
+    Cache::IndexQueries iq{};
+    iq[80] = 1;
+    for (size_t h = 0; h < Cache::QHeads; ++h) q[h*Cache::Head+80] = 16.f;
+    cache.Attend(q, iq, y);
+    check(cache.SelectedRow(2044) == prefix-4 && cache.SelectedRow(2048) == prefix, "KV handoff selection");
+    for (size_t h = 0; h < Cache::QHeads; ++h) {
+        const double mass = 4*std::exp(h < 8 ? 1.0 : -1.0);
+        const double expected = (h < 8 ? 2.0 : -3.0)*mass/(2045+mass);
+        check(std::abs(y[h*Cache::Head]-expected) < 1.e-6, "KV handoff scale or value");
+    }
+}
+
 void long_attention(bool full) {
     // The target block falls outside the first 512 tied scores. Only an
     // actual index lookup can retain it. The query is outside the RoPE slice.
@@ -122,6 +154,7 @@ void long_attention(bool full) {
 int main(int argc, char** argv) try {
     check(argc == 1 || (argc == 2 && std::string(argv[1]) == "--long"), "Expected optional --long");
     simple_attention();
+    encoded_handoff();
     long_attention(argc == 2);
     return 0;
 } catch (const std::exception& e) {

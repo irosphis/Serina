@@ -116,6 +116,20 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             r = await self.client.post(api.CHAT, json=dict(MESSAGE, **opts), headers=AUTH)
             self.assertEqual(r.status, 400)
 
+    async def test_resident(self):
+        child = Mock()
+        child.stdout = asyncio.StreamReader()
+        child.stdout.feed_data(f"ready {api.CONTEXT}\n".encode())
+        with (patch.object(api.gsq_native, "check"),
+              patch.object(asyncio, "create_subprocess_exec", return_value=child) as start):
+            worker = await api.gsq_native.Worker.start(api.CONTEXT, resident=True)
+        self.assertIn("--resident", start.call_args.args)
+        async with TestClient(TestServer(api.gateway(None, b"demo", worker))) as client:
+            self.assertEqual((await client.get(api.MODELS)).status, 401)
+            r = await client.get(api.MODELS, headers=AUTH)
+            model = (await r.json())["data"][0]
+            self.assertEqual((model["backend"], model["context_length"]), ("gsq-fast", 262144))
+
     async def test_native(self):
         child = Mock()
         child.stdin.drain = AsyncMock()

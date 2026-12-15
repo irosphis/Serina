@@ -86,7 +86,7 @@ def verify(path, size, digest):
         # A full pass over 37 GB can displace the still-running NF4 service on a 32 GB host.
         # Tell Linux this is a one-pass read and release verified ranges of inactive files.
         selector = root / ".local/api/backend"
-        inactive = not selector.exists() or selector.read_text().strip() != "gsq325"
+        inactive = not selector.exists() or selector.read_text().strip() not in ("gsq325", "gsq-arc", "gsq-fast")
         if inactive:
             os.posix_fadvise(fp.fileno(), 0, 0, os.POSIX_FADV_NOREUSE)
         sha = hashlib.sha256()

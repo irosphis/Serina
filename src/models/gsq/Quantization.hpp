@@ -18,6 +18,7 @@ struct BlockLayout {
     size_t bytes;
 };
 
+void SplitCodes(Encoding type, const uint8_t* src, size_t count, int8_t* codes, float* scales);
 BlockLayout Layout(Encoding type);
 size_t RowBytes(Encoding type, size_t width);
 void DecodeRow(Encoding type, const uint8_t* src, size_t bytes, float* dst, size_t width);

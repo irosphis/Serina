@@ -77,13 +77,14 @@ def encode(params, context):
 
 
 class Worker:
-    def __init__(self, process, context):
+    def __init__(self, process, context, resident=False):
+        self.backend = "gsq-fast" if resident else "gsq-arc"
         self.child = process
         self.context = context
         self.busy = False
 
     @classmethod
-    async def start(cls, context):
+    async def start(cls, context, resident=False):
         check()
         files = [ROOT / "models/gsq325" / row.split()[2]
                  for row in (ROOT / "tools/gsq.lock").read_text().splitlines()]
@@ -93,9 +94,10 @@ class Worker:
         child = await asyncio.create_subprocess_exec(
             FHS, "-ec", 'exec /serina/native/build/SerinaGsqNative "$@"', "serina",
             *files, TOKENIZER.parent, "--context", str(context), "--worker",
+            *(["--resident"] if resident else []),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env,
         )
-        obj = cls(child, context)
+        obj = cls(child, context, resident)
         try:
             if await obj.read() != f"ready {context}":
                 raise RuntimeError("Unexpected native context")

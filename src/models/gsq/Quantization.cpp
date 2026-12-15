@@ -142,6 +142,38 @@ void decode_iq4_xs(const uint8_t* p, float* dst) {
 }
 } // namespace
 
+// Separate codes from scales without rounding or requantizing any weights.
+void SplitCodes(Encoding type, const uint8_t* src, size_t count, int8_t* codes, float* scales) {
+    const auto layout = Layout(type);
+    if (count % layout.elements) throw std::invalid_argument("Partial projection block");
+    for (size_t off = 0; off < count; off += layout.elements, src += layout.bytes) {
+        if (type == Encoding::Q8_0) {
+            *scales++ = half(load<uint16_t>(src));
+            std::memcpy(codes + off, src + 2, 32);
+        } else if (type == Encoding::Q6_K) {
+            const float d = half(load<uint16_t>(src + 208));
+            for (int g = 0; g < 16; ++g) *scales++ = d * load<int8_t>(src + 192 + g);
+            for (int g = 0; g < 8; ++g) {
+                for (int j = 0; j < 32; ++j) {
+                    const int lo = nibble(src[32 * ((g / 4) * 2 + g % 2) + j], g / 2);
+                    const int hi = (src[128 + 32 * (g / 4) + j] >> (2 * (g % 4))) & 3;
+                    codes[off + 32 * g + j] = (lo | (hi << 4)) - 32;
+                }
+            }
+        } else if (type == Encoding::IQ4_XS) {
+            const float d = half(load<uint16_t>(src));
+            const int high = load<uint16_t>(src + 2);
+            for (int g = 0; g < 8; ++g) {
+                const int scale = nibble(src[4 + g / 2], g) | (((high >> (2 * g)) & 3) << 4);
+                *scales++ = d * (scale - 32);
+                for (int j = 0; j < 32; ++j)
+                    codes[off + 32 * g + j] = kvalues_iq4nl[nibble(src[8 + 16 * g + j % 16], j / 16)];
+            }
+        } else
+            throw std::invalid_argument("Unsupported split projection");
+    }
+}
+
 BlockLayout Layout(Encoding type) {
     switch (type) {
         case Encoding::F32:     return {"F32", 1, 4};

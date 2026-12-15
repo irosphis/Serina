@@ -4,6 +4,7 @@
 
 #include <aurex/memory.hpp>
 #include <aurex/ops_iq.hpp>
+#include <aurex/ops_gsq.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -14,7 +15,6 @@ namespace {
 #include "ggml/iq_tables.inc"
 
 using Model = Qwen4Exp;
-using aurex::bf16;
 using aurex::ze_check;
 constexpr int H = Model::Hidden;
 constexpr int F = Model::Intermediate;
@@ -23,11 +23,7 @@ constexpr int G = R + 1;
 constexpr size_t RouterBytes = (Model::Experts + 1) * H * sizeof(float);
 constexpr size_t MaxRoutedBytes = 3 * H * F / 256 * 144;
 
-struct alignas(64) Parameters {
-    uint64_t gu[G], down[G];
-    float weights[G];
-    alignas(64) bf16 input[H];
-};
+using Parameters = aurex::gsq::Route;
 
 size_t matrix_bytes(const Tensor* t) { return t->Dims()[1] * t->Stride(); }
 
@@ -70,17 +66,17 @@ struct ArcMoeWorkspace::Impl {
     Parameters* args;
     aurex::IqCodebooks* tables;
     float *gu, *down, *merged;
-    bf16* hidden;
+    float* hidden;
 
     explicit Impl(aurex::Context& context)
-        : ctx(context), device(ctx, 512*1024), params(ctx, sizeof(Parameters)), result(ctx, H*sizeof(float)),
-          staging(ctx, R*MaxRoutedBytes), host(new (params.data()) Parameters{}),
+        : ctx(context), device(ctx, 512 * 1024), params(ctx, sizeof(Parameters)), result(ctx, H * sizeof(float)),
+          staging(ctx, R * MaxRoutedBytes), host(new (params.data()) Parameters{}),
           args(static_cast<Parameters*>(device.allocate(sizeof(Parameters)))),
           tables(static_cast<aurex::IqCodebooks*>(device.allocate(sizeof(aurex::IqCodebooks)))),
-          gu(static_cast<float*>(device.allocate(G*2*F*sizeof(float)))),
-          down(static_cast<float*>(device.allocate(G*H*sizeof(float)))),
-          merged(static_cast<float*>(device.allocate(H*sizeof(float)))),
-          hidden(static_cast<bf16*>(device.allocate(G*F*sizeof(bf16)))) {
+          gu(static_cast<float*>(device.allocate(G * 2 * F * sizeof(float)))),
+          down(static_cast<float*>(device.allocate(G * H * sizeof(float)))),
+          merged(static_cast<float*>(device.allocate(H * sizeof(float)))),
+          hidden(static_cast<float*>(device.allocate(G * F * sizeof(float)))) {
         auto* t = new (staging.data()) aurex::IqCodebooks{};
         std::memcpy(t->iq1, iq1s_grid, sizeof(iq1s_grid));
         std::memcpy(t->iq2xxs, iq2xxs_grid, sizeof(iq2xxs_grid));
@@ -142,26 +138,55 @@ struct ArcMoeLayer::Impl {
         const auto list = commands.list;
         commands.Copy(ws.args, ws.host, sizeof(Parameters));
         commands.Barrier();
+        AppendExperts(list, ws.merged);
+        commands.Copy(ws.result.data(), ws.merged, H * sizeof(float));
+        ze_check(zeCommandListClose(list), "GSQ close");
+    }
+
+    void AppendExperts(ze_command_list_handle_t list, float* result) {
+        auto barrier = [&] { ze_check(zeCommandListAppendBarrier(list, nullptr, 0, nullptr), "GSQ barrier"); };
         auto gate = [&](const Model::Projections& p, int rank, int count) {
-            aurex::append_iq_xmx_l0(ws.ctx, list, {Base(), ws.args->gu + rank, ws.tables,
-                ws.args->input, ws.gu + 2*F*rank, count, 1, 2*F, H, 0, gpu_type(p.gate->Type())});
+            aurex::append_iq_row_l0(ws.ctx, list,
+                                    {Base(), ws.args->gu + rank, ws.tables, ws.args->input, ws.gu + 2 * F * rank,
+                                     count, 1, 2 * F, H, 0, gpu_type(p.gate->Type())});
         };
         gate(layer.routed, 0, R);
         gate(layer.shared, R, 1);
-        commands.Barrier();
+        barrier();
         aurex::append_iq_swiglu_l0(ws.ctx, list, ws.gu, ws.hidden, G, F);
-        commands.Barrier();
+        barrier();
         auto down = [&](const Model::Projections& p, int rank, int count) {
-            aurex::append_iq_xmx_l0(ws.ctx, list, {Base(), ws.args->down + rank, ws.tables,
-                ws.hidden + F*rank, ws.down + H*rank, count, 1, H, F, F, gpu_type(p.down->Type())});
+            aurex::append_iq_row_l0(ws.ctx, list,
+                                    {Base(), ws.args->down + rank, ws.tables, ws.hidden + F * rank,
+                                     ws.down + H * rank, count, 1, H, F, F, gpu_type(p.down->Type())});
         };
         down(layer.routed, 0, R);
         down(layer.shared, R, 1);
-        commands.Barrier();
-        aurex::append_iq_merge_l0(ws.ctx, list, ws.down, ws.args->weights, ws.merged, G, H);
-        commands.Barrier();
-        commands.Copy(ws.result.data(), ws.merged, H*sizeof(float));
-        ze_check(zeCommandListClose(list), "GSQ close");
+        barrier();
+        aurex::append_iq_merge_l0(ws.ctx, list, ws.down, ws.args->weights, result, G, H);
+        barrier();
+    }
+
+    void AppendResident(const aurex::gsq::List& l) {
+        if (sharedOffset != Model::Experts * routed.Bytes())
+            throw std::logic_error("Expected full expert residency");
+        for (size_t offset = 0; offset < Model::Experts; offset += R) {
+            ExpertSlots::Ids ids;
+            for (int i = 0; i < R; ++i) {
+                ids[i] = offset + i;
+                routed.Pack(layer.routed, ids[i], ws.staging.as<uint8_t>() + i * routed.Bytes());
+            }
+            if (slots.Reserve(ids).slots != ids) throw std::logic_error("Expected identity slots");
+            ws.ctx.copy_sync(Base() + offset * routed.Bytes(), ws.staging.data(), R * routed.Bytes());
+        }
+        using TV = aurex::TensorView;
+        constexpr auto f32 = aurex::DType::F32;
+        aurex::detail::append_gemv_f32_l0(
+            ws.ctx, l.cmd, TV::make_2d(Base() + sharedOffset + shared.Bytes(), Model::Experts + 1, H, f32),
+            TV::make_1d(l.s->x, H, f32), TV::make_1d(ws.down, Model::Experts + 1, f32));
+        ze_check(zeCommandListAppendBarrier(l.cmd, nullptr, 0, nullptr), "GSQ routing barrier");
+        l.route(ws.down, ws.args, int(routed.Bytes()), int(routed.gate + routed.up), int(shared.gate + shared.up));
+        AppendExperts(l.cmd, l.s->result);
     }
 
     Model::Result Forward(const Model::Vector& input) {
@@ -173,7 +198,7 @@ struct ArcMoeLayer::Impl {
         Model::Result result{Model::SelectExperts(scores), {}};
         const auto plan = slots.Reserve(result.ids);
         auto& p = *ws.host;
-        for (int i = 0; i < H; ++i) p.input[i] = bf16(input[i]);
+        for (int i = 0; i < H; ++i) p.input[i] = input[i];
         size_t misses = 0;
         usable = false;
         try {
@@ -221,5 +246,8 @@ ArcMoeLayer::ArcMoeLayer(ArcMoeWorkspace& ws, const Model& model, size_t layer, 
     : impl(std::make_unique<Impl>(*ws.impl, model, layer, slots)) {}
 ArcMoeLayer::~ArcMoeLayer() = default;
 Model::Result ArcMoeLayer::Forward(const Model::Vector& input) { return impl->Forward(input); }
+void ArcMoeLayer::AppendResident(const aurex::gsq::List& l) {
+    impl->AppendResident(l);
+}
 ArcMoeLayer::Stats ArcMoeLayer::GetStats() const { return impl->stats; }
 } // namespace aila::gsq

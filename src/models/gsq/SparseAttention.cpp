@@ -102,7 +102,7 @@ void SparseAttention::Reset() {
     std::vector<Score>().swap(scores);
 }
 
-void SparseAttention::Append(Kv key, const Kv& value, const IndexKey& raw, const IndexKey& norm) {
+SparseAttention::Page& SparseAttention::CurrentPage() {
     if (length == capacity) throw std::length_error("GSQ context exhausted");
     if (length/PageSize == pages.size()) {
         // Only allocate a page when entering it, including at the 1M setting.
@@ -110,7 +110,31 @@ void SparseAttention::Append(Kv key, const Kv& value, const IndexKey& raw, const
         if (scores.capacity() < target) scores.reserve(std::max(target, scores.capacity()*2));
         pages.emplace_back(std::make_unique<Page>());
     }
-    auto& page = *pages[length/PageSize];
+    return *pages[length / PageSize];
+}
+
+void SparseAttention::AppendEncoded(const int8_t* k, const int8_t* v, const float* ks, const float* vs,
+                                    const int8_t* index, float indexScale) {
+    auto& page = CurrentPage();
+    auto& row = page.kv[length % PageSize];
+    for (size_t h = 0; h < KvHeads; ++h) {
+        std::copy_n(k + h * Head, Head, row.key[h].bytes.data());
+        std::copy_n(v + h * Head, Head, row.value[h].bytes.data());
+        row.key[h].scale = ks[h];
+        row.value[h].scale = vs[h];
+    }
+    if (length % Pool == Pool - 1) {
+        auto& key = page.index[(length % PageSize) / Pool];
+        std::copy_n(index, Index, key.bytes.data());
+        key.scale = indexScale;
+        pending.fill(0);
+    }
+    ++length;
+    selectedCount = 0;
+}
+
+void SparseAttention::Append(Kv key, const Kv& value, const IndexKey& raw, const IndexKey& norm) {
+    auto& page = CurrentPage();
     auto& row = page.kv[length%PageSize];
     Rotation position(length);
     for (size_t h = 0; h < KvHeads; ++h) {

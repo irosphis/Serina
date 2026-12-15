@@ -1,5 +1,8 @@
 #include "ArcDecoder.hpp"
 #include "ArcLinear.hpp"
+#include "ArcCommands.hpp"
+#include <aurex/ops_gsq.hpp>
+#include <aurex/memory.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -319,6 +322,166 @@ struct Draft {
         *proposal = int(std::max_element(scratch.begin(),scratch.end())-scratch.begin());
     }
 };
+// The full-residency path owns one fixed-address graph, including both
+// recurrent and attention state. Only input embeddings and the final scores
+// cross the host boundary during a decoder step.
+namespace ag = aurex::gsq;
+using Layers = std::array<std::unique_ptr<Layer>, Model::Layers>;
+struct Resident {
+    aurex::Context& ctx;
+    aurex::DeviceArena arena;
+    aurex::PinnedHostBuffer input, output, stage;
+    ag::Scratch* s;
+    ag::Input* in;
+    std::array<ag::History*, 30> states{};
+    std::array<ag::KV*, 10> caches{};
+    float* pleHistory;
+    float* logits;
+    Commands body, head, greedy;
+    size_t steps = 0;
+
+    template <class T> T* alloc(size_t n = 1) { return static_cast<T*>(arena.allocate(n * sizeof(T))); }
+
+    template <class Array> float* upload(const Array& data) {
+        auto* ptr = alloc<float>(data.size());
+        std::memcpy(stage.data(), data.data(), sizeof(data));
+        ctx.copy_sync(ptr, stage.data(), sizeof(data));
+        return ptr;
+    }
+
+    void MixerGraph(const ag::List& l, Mixer& mix) {
+        l.norm(upload(mix.gamma));
+        mix.down.Append(l, s->norm, s->lo);
+        l.activate();
+        mix.up.Append(l, s->lo, s->up);
+        l.mix();
+    }
+
+    Resident(aurex::Context& context, Layers& layers, Ple& ple, Mixer& mixer, ArcLinear& lm)
+        : ctx(context), arena(ctx, 424 << 20), input(ctx, sizeof(ag::Input)),
+          output(ctx, ArcDecoder::Vocab * sizeof(float)), stage(ctx, sizeof(ag::KV)), s(alloc<ag::Scratch>()),
+          in(alloc<ag::Input>()), pleHistory(alloc<float>(9 * 8192)), logits(alloc<float>(ArcDecoder::Vocab)),
+          body(ctx), head(ctx), greedy(ctx) {
+        const ag::List l{ctx, body.list, s, in};
+        body.Copy(in, input.data(), sizeof(*in));
+        body.Barrier();
+        l.embed();
+        size_t r = 0, a = 0;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            auto& layer = *layers[i];
+            if (i == 1) {
+                ple.key.Append(l, in->ngram, s->keys);
+                ple.value.Append(l, in->ngram, s->values);
+                l.ple(upload(ple.keyNorm), upload(ple.queryNorm), upload(ple.convNorm), upload(ple.conv.weights),
+                      pleHistory);
+            }
+            MixerGraph(l, layer.attentionMix);
+            if (layer.full) {
+                auto& f = *layer.full;
+                f.q.Append(l, s->x, s->projection);
+                f.k.Append(l, s->x, s->keys);
+                f.v.Append(l, s->x, s->values);
+                f.indexK.Append(l, s->x, s->lo);
+                f.indexQ.Append(l, s->x, s->iq);
+                auto* kv = caches.at(a++) = alloc<ag::KV>();
+                l.attention(upload(f.qNorm), upload(f.kNorm), upload(f.iqNorm), upload(f.ikNorm), kv);
+                f.output.Append(l, s->intermediate, s->result);
+            } else {
+                auto& d = *layer.recurrent;
+                d.qkvz.Append(l, s->x, s->projection);
+                d.betaAlpha.Append(l, s->x, s->ba);
+                auto* state = states.at(r++) = alloc<ag::History>();
+                l.delta(upload(d.conv.weights), upload(d.a), upload(d.dt), upload(d.gamma), state);
+                d.output.Append(l, s->intermediate, s->result);
+            }
+            l.add();
+            MixerGraph(l, layer.ffnMix);
+            layer.moe.AppendResident(l);
+            l.add();
+        }
+        aurex::ze_check(zeCommandListClose(body.list), "GSQ body close");
+        const ag::List h{ctx, head.list, s, in};
+        MixerGraph(h, mixer);
+        lm.Append(h, s->x, logits);
+        const ag::List g{ctx, greedy.list, s, in};
+        MixerGraph(g, mixer);
+        lm.Append(g, s->x, logits);
+        int* ids = alloc<int>(256);
+        g.greedy(logits, alloc<float>(256), ids);
+        greedy.Copy(output.data(), ids, sizeof(int));
+        aurex::ze_check(zeCommandListClose(greedy.list), "GSQ greedy close");
+        head.Copy(output.data(), logits, output.size());
+        aurex::ze_check(zeCommandListClose(head.list), "GSQ head close");
+        Reset();
+    }
+
+    void Reset() {
+        std::memset(stage.data(), 0, sizeof(ag::History));
+        for (auto* h : states) ctx.copy_sync(h, stage.data(), sizeof(*h));
+        ctx.copy_sync(pleHistory, stage.data(), 9 * sizeof(Wide));
+        // Rows are rewritten in causal order. No KV clear is needed.
+    }
+
+    void Run(size_t pos, const Vec& embed, const Vec& ngram, ArcDecoder::Logits* result, int* winner) {
+        auto* host = input.as<ag::Input>();
+        host->position = int(pos);
+        std::memcpy(host->embedding, embed.data(), sizeof(embed));
+        std::memcpy(host->ngram, ngram.data(), sizeof(ngram));
+        for (int i = 0; i < 32; ++i) {
+            const double angle = pos * std::pow(10000000., -double(i) / 32);
+            host->cosine[i] = float(std::cos(angle));
+            host->sine[i] = float(std::sin(angle));
+            const double start = (pos - pos % 4) * std::pow(10000000., -double(i) / 32);
+            host->poolCosine[i] = float(std::cos(start));
+            host->poolSine[i] = float(std::sin(start));
+        }
+        try {
+            ctx.execute_command_list(body.list, !result && !winner);
+            if (winner) {
+                ctx.execute_command_list(greedy.list, true);
+                *winner = *output.as<int>();
+                if (*winner < 0 || size_t(*winner) >= ArcDecoder::Vocab)
+                    throw std::runtime_error("Non-finite GSQ scores");
+            }
+            if (result) {
+                ctx.execute_command_list(head.list, true);
+                std::memcpy(result->data(), output.data(), output.size());
+                validate(*result);
+            }
+        } catch (...) {
+            ctx.sync_all();
+            throw;
+        }
+        ++steps;
+    }
+
+    // Transfer once when the fixed device cache fills. Preserve the encoded
+    // values exactly, including both the pooled keys and their rotary phase.
+    void Export(Layers& layers, Ple& ple) {
+        size_t r = 0, a = 0;
+        ctx.copy_sync(stage.data(), pleHistory, sizeof(ple.conv.history));
+        std::memcpy(ple.conv.history.data(), stage.data(), sizeof(ple.conv.history));
+        for (auto& layer : layers) {
+            if (layer->full) {
+                auto& f = *layer->full;
+                ctx.copy_sync(stage.data(), caches.at(a++), sizeof(ag::KV));
+                const auto* kv = stage.as<ag::KV>();
+                static_assert(ag::Capacity % SparseAttention::Pool == 0);
+                for (size_t i = 0; i < ag::Capacity; ++i) {
+                    const auto& row = kv->rows[i];
+                    const auto& key = kv->index[i / 4];
+                    f.cache.AppendEncoded(row.k, row.v, row.ks, row.vs, key.code, key.scale);
+                }
+            } else {
+                auto& d = *layer->recurrent;
+                ctx.copy_sync(stage.data(), states.at(r++), sizeof(ag::History));
+                auto* h = stage.as<ag::History>();
+                std::memcpy(d.state.data(), h->state, sizeof(h->state));
+                std::memcpy(d.conv.history.data(), h->conv, sizeof(h->conv));
+            }
+        }
+    }
+};
 } // namespace
 
 struct ArcDecoder::Impl {
@@ -331,6 +494,7 @@ struct ArcDecoder::Impl {
     ArcLinear lm;
     std::array<std::unique_ptr<Layer>,Model::Layers> layers;
     std::unique_ptr<Draft> draft;
+    std::unique_ptr<Resident> resident;
     Wide last{};
     const Tensor& tokens;
     std::array<int,3> history{};
@@ -345,6 +509,11 @@ struct ArcDecoder::Impl {
             throw std::invalid_argument("Context exceeds the native 1M limit");
         for (size_t i = 0; i < layers.size(); ++i)
             layers[i] = std::make_unique<Layer>(ws,ms,m,i,"blk."+std::to_string(i)+".",options);
+        if (opts.resident) {
+            if (opts.slots != Model::Experts || opts.mtp)
+                throw std::invalid_argument("Resident mode requires 256 slots and no MTP");
+            resident = std::make_unique<Resident>(ctx, layers, ple, head, lm);
+        }
         if (opts.mtp) draft = std::make_unique<Draft>(ws,ms,m,opts);
     }
 
@@ -374,7 +543,7 @@ struct ArcDecoder::Impl {
         }
     }
 
-    void Step(int token, Logits* logits, int* proposal = nullptr) {
+    void Step(int token, Logits* logits, int* proposal = nullptr, int* winner = nullptr) {
         if (!valid) throw std::runtime_error("Reset decoder after failed step");
         if (pos >= options.context) throw std::length_error("GSQ context exhausted");
         if (token < 0 || size_t(token) >= Vocab) throw std::out_of_range("GSQ token id");
@@ -390,6 +559,13 @@ struct ArcDecoder::Impl {
         history[2] = token;
         const auto count = std::min<size_t>(pos+1,history.size());
         const auto ngram = model.LookupNgram(history.data()+history.size()-count,count);
+        if (resident && pos < ag::Capacity) {
+            resident->Run(pos, embedding, ngram, logits, winner);
+            ++pos;
+            valid = true;
+            return;
+        }
+        if (resident && pos == ag::Capacity) resident->Export(layers, ple);
         for (size_t i = 0; i < layers.size(); ++i) {
             if (i == 1) ple.Apply(pos,ngram,x);
             layers[i]->Apply(pos,x);
@@ -441,8 +617,18 @@ ArcDecoder::~ArcDecoder() = default;
 size_t ArcDecoder::Position() const { return impl->pos; }
 size_t ArcDecoder::Capacity() const { return impl->options.context; }
 void ArcDecoder::Step(int token, Logits* logits) { impl->Step(token,logits); }
+int ArcDecoder::StepGreedy(int token, Logits& scratch) {
+    if (impl->resident && impl->pos < ag::Capacity) {
+        int winner = -1;
+        impl->Step(token, nullptr, nullptr, &winner);
+        return winner;
+    }
+    Step(token, &scratch);
+    return int(std::max_element(scratch.begin(), scratch.end()) - scratch.begin());
+}
 int ArcDecoder::VerifyGreedy(int token, Logits& next) { return impl->VerifyGreedy(token,next); }
 void ArcDecoder::Reset() {
+    if (impl->resident) impl->resident->Reset();
     if (impl->draft) impl->draft->layer.full->cache.Reset();
     for (auto& layer : impl->layers) {
         if (layer->full) layer->full->cache.Reset();
@@ -456,10 +642,15 @@ void ArcDecoder::Reset() {
 size_t ArcDecoder::KvBytes() const {
     size_t bytes = impl->draft ? impl->draft->layer.full->cache.AllocatedBytes() : 0;
     for (const auto& layer : impl->layers) if (layer->full) bytes += layer->full->cache.AllocatedBytes();
+    if (impl->resident) bytes += 10 * sizeof(ag::KV);
     return bytes;
 }
 ArcMoeLayer::Stats ArcDecoder::CacheStats() const {
     ArcMoeLayer::Stats result;
+    if (impl->resident) {
+        result.calls = impl->resident->steps * Model::Layers;
+        result.hits = result.calls * Model::Used;
+    }
     for (const auto& layer : impl->layers) {
         const auto stats = layer->moe.GetStats();
         result.calls += stats.calls;

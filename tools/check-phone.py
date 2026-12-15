@@ -65,7 +65,7 @@ def main():
     args = parser.parse_args()
     loopback_ok = check_api("127.0.0.1")
     selector = Path(__file__).resolve().parents[1] / ".local/api/backend"
-    if selector.exists() and selector.read_text().strip() == "gsq325":
+    if selector.exists() and selector.read_text().strip() in ("gsq325", "gsq-arc", "gsq-fast"):
         print("GSQ 3.25 只在本机提供 API，跳过 Tailscale 检查。")
         if loopback_ok:
             check_chatbox("127.0.0.1")
