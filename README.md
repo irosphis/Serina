@@ -6,7 +6,7 @@ Serina 在 NixOS 上使用 Intel Arc A770。当前部署的 API 使用 Qwen4-35B
 
 本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
 
-原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 作为外部依赖固定在 `2bf313b`。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
+原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 以 `2bf313b` 为基线，构建时自动应用[本地 IQ 算子补丁](tools/aurex/iq.patch)。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
 
 ```bash
 git diff --stat 0.4.1..HEAD
@@ -25,6 +25,14 @@ bash serina.sh gsq-check --layer 39
 ```
 
 这项检查不会生成文本、占用 GPU 或切换服务。它只抽样读取权重。要检查两份完整文件的 SHA-256，请运行 `bash serina.sh gsq-verify`。原生 GSQ 的数值对照与 256K 内存预算见 [Qwen4Exp 实现说明](docs/Qwen4Exp_A770.md#serina-local-fork)。
+
+在 A770 上，`gsq-arc` 会依次检查 40 层的路由、XMX 专家计算、共享专家和缓存换入换出。它使用固定向量逐层验证，每次只为一层申请显存。测试期间会占用部分 GPU 算力，不会重启 API。单层耗时不能直接换算成整模型生成速度。
+
+```bash
+bash serina.sh test-aurex
+bash serina.sh gsq-arc
+bash serina.sh gsq-arc --layer 0 --bench
+```
 
 ## 3.25 位 GGUF 与 256K
 

@@ -1,0 +1,478 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..561c0d0d9b6822722270319f7686ac298118c797 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -85,6 +85,7 @@ add_library(aurex STATIC
+     src/kernels/conv_pool_ops.cpp
+     src/kernels/ops_fp16.cpp
+     src/kernels/moe_quant_ops.cpp
++    src/kernels/iq_xmx.cpp
+     src/kernels/sdpa_bf16.cpp
+     src/kernels/quant_int4_nf4.cpp
+     src/kernels/quant_nf4_gemm.cpp
+@@ -208,6 +209,10 @@ if(AUREX_BUILD_TESTS)
+     target_link_libraries(test_fp16 PRIVATE Aurex::aurex)
+     add_test(NAME aurex_fp16_tests COMMAND test_fp16)
+ 
++    add_executable(test_iq_xmx tests/test_iq_xmx.cpp)
++    target_link_libraries(test_iq_xmx PRIVATE Aurex::aurex)
++    add_test(NAME aurex_iq_xmx_tests COMMAND test_iq_xmx)
++
+     add_executable(test_moe_quant tests/test_moe_quant.cpp)
+     target_link_libraries(test_moe_quant PRIVATE Aurex::aurex)
+     add_test(NAME moe_quant_tests COMMAND test_moe_quant)
+diff --git a/include/aurex/ops_iq.hpp b/include/aurex/ops_iq.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc5d7d70586eca647b6dd23a0be33ef796732a6d
+--- /dev/null
++++ b/include/aurex/ops_iq.hpp
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include "aurex/context.hpp"
++
++namespace aurex {
++
++// Codebooks are supplied once by the host. All indices and signs are kept
++// in their original GGML blocks, including when a matrix is moved to a new slot.
++struct alignas(64) IqCodebooks {
++    uint64_t iq1[2048], iq2xxs[256], iq2xs[512], iq2s[1024];
++    uint32_t iq3xxs[256], iq3s[512];
++    uint8_t signs[128];
++};
++
++enum class IqType : uint32_t { Q8_0=8, IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, IQ1_M=29 };
++
++// C[g,M,N] = X[g,M,K] * W[g,N,K]^T. A zero input stride broadcasts X.
++// offsets[g] is a device-side byte offset in the packed arena. The caller
++// validates its range against the allocation when updating the slot table.
++// M = 1 or a multiple of 8. N and K are multiples of 8 and 256 respectively.
++struct IqProduct {
++    const uint8_t* arena;
++    const uint64_t* offsets;
++    const IqCodebooks* tables;
++    const bf16* x;
++    float* out;
++    int groups, m, n, k;
++    int input_stride;  // elements between groups
++    IqType type;
++};
++
++void iq_xmx(Context& ctx, const IqProduct& op);
++void append_iq_xmx_l0(Context& ctx, ze_command_list_handle_t list, const IqProduct& op);
++
++// One row per group, with gate and up concatenated before the activation.
++// The final group can be an independently sigmoid-gated shared expert.
++void append_iq_swiglu_l0(Context& ctx, ze_command_list_handle_t list, const float* gate_up,
++                         bf16* hidden, int groups, int width);
++void append_iq_merge_l0(Context& ctx, ze_command_list_handle_t list, const float* products,
++                        const float* weights, float* output, int groups, int width);
++
++namespace detail {
++// Existing F32 emitter, used for the IQ feed-forward router before slot selection.
++std::string append_gemv_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
++                               const TensorView& A, const TensorView& x, const TensorView& y);
++} // namespace detail
++} // namespace aurex
+diff --git a/src/kernels/iq_xmx.cpp b/src/kernels/iq_xmx.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2f8d78150
+--- /dev/null
++++ b/src/kernels/iq_xmx.cpp
+@@ -0,0 +1,274 @@
++#include "aurex/ops_iq.hpp"
++#include "internal/kernel_registry.hpp"
++
++#include <sycl/ext/oneapi/matrix/matrix.hpp>
++#include <sycl/ext/oneapi/group_local_memory.hpp>
++#include <limits>
++
++namespace aurex {
++namespace {
++namespace mx = sycl::ext::oneapi::experimental::matrix;
++using Sg = sycl::sub_group;
++
++template<IqType T> constexpr int block_size() {
++    if constexpr (T == IqType::Q8_0) return 34;
++    if constexpr (T == IqType::IQ1_M) return 56;
++    if constexpr (T == IqType::IQ2_XXS) return 66;
++    if constexpr (T == IqType::IQ2_XS) return 74;
++    if constexpr (T == IqType::IQ2_S) return 82;
++    if constexpr (T == IqType::IQ3_XXS) return 98;
++    return 110;
++}
++
++inline uint16_t u16(const uint8_t* p) { return p[0] | (unsigned(p[1]) << 8); }
++inline uint32_t u32(const uint8_t* p) { return u16(p) | (uint32_t(u16(p+2)) << 16); }
++inline float fp16(uint16_t bits) { return float(sycl::bit_cast<sycl::half>(bits)); }
++inline int nibble(uint8_t x, int lane) { return (x >> (4*(lane&1))) & 15; }
++
++struct Octet {
++    uint64_t grid;
++    unsigned signs;
++    float scale;
++    float delta;
++
++    template<IqType T> bf16 get(int j) const {
++        int v = int8_t(grid >> (j*8));
++        if constexpr (T == IqType::IQ1_M) return bf16(scale * (v + delta));
++        return bf16(scale * ((signs >> j) & 1 ? -v : v));
++    }
++};
++
++// One 8-lane subgroup owns eight output channels. Each lane decodes
++// two octets of one output channel directly into a packed DPAS operand.
++template<IqType T>
++inline Octet read_octet(const uint8_t* p, const IqCodebooks& t, int g) {
++    if constexpr (T == IqType::Q8_0) {
++        const auto* v = p + 2 + 8*g;
++        return {u32(v) | (uint64_t(u32(v+4)) << 32), 0, fp16(u16(p)), 0};
++    }
++    const int b = g / 4, lane = g % 4;
++    if constexpr (T == IqType::IQ1_M) {
++        const uint16_t d = (p[49] >> 4) | (p[51] & 240) | ((p[53] & 240) << 4) | ((p[55] & 240) << 8);
++        const int scale = (u16(p+48+2*(g/8)) >> (3*((g/2)%4))) & 7;
++        const int hi = nibble(p[32+g/2], g);
++        return {t.iq1[p[g] | ((hi&7)<<8)], 0, fp16(d)*(2*scale+1), (hi&8) ? -0.125f : 0.125f};
++    }
++    const float d = fp16(u16(p));
++    const auto* q = p + 2;
++    if constexpr (T == IqType::IQ2_XXS || T == IqType::IQ3_XXS) {
++        const auto info = u32(q + (T == IqType::IQ2_XXS ? 8*b+4 : 64+4*b));
++        const unsigned signs = t.signs[(info >> (7*lane)) & 127];
++        const float scale = d * (0.5f + (info >> 28));
++        if constexpr (T == IqType::IQ2_XXS) {
++            return {t.iq2xxs[q[8*b+lane]], signs, scale * 0.25f, 0};
++        } else {
++            const auto grid = t.iq3xxs[q[2*g]] | (uint64_t(t.iq3xxs[q[2*g+1]]) << 32);
++            return {grid, signs, scale * 0.5f, 0};
++        }
++    } else if constexpr (T == IqType::IQ2_XS) {
++        const auto code = u16(q + 2*g);
++        return {t.iq2xs[code & 511], t.signs[code >> 9], d*(0.5f+nibble(q[64+b], lane/2))*0.25f, 0};
++    } else if constexpr (T == IqType::IQ2_S) {
++        const auto code = q[g] | (((q[64+b] >> (2*lane)) & 3) << 8);
++        return {t.iq2s[code], q[32+g], d*(0.5f+nibble(q[72+b], lane/2))*0.25f, 0};
++    } else {
++        const int hi = q[64+b] >> (2*lane);
++        const auto grid = t.iq3s[q[2*g] | ((hi&1)<<8)]
++                        | (uint64_t(t.iq3s[q[2*g+1] | ((hi&2)<<7)]) << 32);
++        return {grid, q[72+g], d*(1+2*nibble(q[104+b/2], b)), 0};
++    }
++}
++
++template<class T>
++inline auto global_ptr(T* p) {
++    return sycl::address_space_cast<sycl::access::address_space::global_space,
++                                    sycl::access::decorated::yes>(p);
++}
++
++template<IqType T, int Rows>
++struct IqXmx {
++    const uint8_t* arena;
++    const uint64_t* offsets;
++    const IqCodebooks* tables;
++    const bf16* x;
++    float* out;
++    int m, n, k, input_stride;
++
++    [[sycl::reqd_sub_group_size(8)]]
++    void operator()(sycl::nd_item<1> it) const {
++        auto sg = it.get_sub_group();
++        // A single token has too few tiles to occupy DG2. Sixteen subgroups
++        // consume adjacent pieces of K, then combine their FP32 accumulators.
++        constexpr int splits = Rows == 1 ? 16 : 1;
++        const int part = Rows == 1 ? int(sg.get_group_linear_id()) : 0;
++        const int idx = Rows == 1 ? int(it.get_group_linear_id())*8 + int(sg.get_local_linear_id())
++                                  : int(it.get_global_linear_id());
++        const int col = idx % n;
++        const int tile = idx / n;
++        const int group = (tile * Rows) / m;
++        const int row = (tile * Rows) % m;
++        const int start = col & ~7;
++        const bf16* input = x + size_t(group)*input_stride + row*k;
++        constexpr int width = T == IqType::Q8_0 ? 32 : 256;
++        const uint8_t* w = arena + offsets[group] + size_t(col)*(k/width)*block_size<T>();
++        mx::joint_matrix<Sg, float, mx::use::accumulator, Rows, 8> acc;
++        mx::joint_matrix<Sg, bf16, mx::use::a, Rows, 16, mx::layout::row_major> a;
++        mx::joint_matrix<Sg, bf16, mx::use::b, 16, 8, mx::layout::ext_intel_packed> b;
++        mx::joint_matrix_fill(sg, acc, 0.0f);
++        for (int i = part*16; i < k; i += 16*splits) {
++            mx::joint_matrix_load(sg, a, global_ptr(input+i), k);
++            const uint8_t* block = w + (i/width)*block_size<T>();
++            const int octet = (i%width)/8;
++            const auto lo = read_octet<T>(block, *tables, octet);
++            const auto hi = read_octet<T>(block, *tables, octet+1);
++            int j = 0;
++            mx::joint_matrix_fill(sg, b, bf16(0.0f));
++            mx::joint_matrix_apply(sg, b, [&](bf16& v) {
++                v = (j < 8 ? lo : hi).template get<T>(j & 7);
++                ++j;
++            });
++            mx::joint_matrix_mad(sg, acc, a, b, acc);
++        }
++        if constexpr (Rows == 1) {
++            auto partial = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8*splits]>(it.get_group());
++            const int lane = int(sg.get_local_linear_id());
++            mx::joint_matrix_apply(sg, acc, [&](float& v) { (*partial)[8*part+lane] = v; });
++            sycl::group_barrier(it.get_group());
++            if (part == 0) {
++                float sum = 0;
++                #pragma unroll
++                for (int j = 0; j < splits; ++j) sum += (*partial)[8*j+lane];
++                out[idx] = sum;
++            }
++        } else {
++            mx::joint_matrix_store(sg, acc, global_ptr(out + size_t(tile)*Rows*n + start), n, mx::layout::row_major);
++        }
++    }
++};
++
++template<IqType T, int Rows>
++void submit(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++    using Kernel = IqXmx<T, Rows>;
++    const size_t count = size_t(op.groups) * (op.m / Rows) * op.n * (Rows == 1 ? 16 : 1);
++    const uint32_t wg = Rows == 1 ? 128 : ((count%64 == 0) ? 64 : 8);
++    if (!list) {
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(count, wg),
++            Kernel{op.arena, op.offsets, op.tables, op.x, op.out, op.m, op.n, op.k, op.input_stride});
++        return;
++    }
++    const auto key = "iq_xmx_" + std::to_string(uint32_t(T)) + "_m" + std::to_string(Rows);
++    // Q8_0 has no codebook access. The device compiler elides the unused pointer.
++    constexpr bool usesTable = T != IqType::Q8_0;
++    auto& entry = ctx.kernel_registry().get_or_load<Kernel>(ctx, key, usesTable ? 9 : 8);
++    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " register spill");
++    auto kernel = entry.ze_kernel;
++    uint32_t index = 0;
++    auto arg = [&](const auto& v) {
++        ze_check(zeKernelSetArgumentValue(kernel, index++, sizeof(v), &v), key.c_str());
++    };
++    arg(op.arena); arg(op.offsets);
++    if constexpr (usesTable) arg(op.tables);
++    arg(op.x); arg(op.out);
++    arg(op.m); arg(op.n); arg(op.k); arg(op.input_stride);
++    ze_check(zeKernelSetGroupSize(kernel, wg, 1, 1), key.c_str());
++    ze_group_count_t groups{uint32_t(count / wg), 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(list, kernel, &groups, nullptr, 0, nullptr), key.c_str());
++}
++
++template<int Rows>
++void dispatch(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++    switch (op.type) {
++        case IqType::Q8_0: return submit<IqType::Q8_0, Rows>(ctx, list, op);
++        case IqType::IQ1_M: return submit<IqType::IQ1_M, Rows>(ctx, list, op);
++        case IqType::IQ2_XXS: return submit<IqType::IQ2_XXS, Rows>(ctx, list, op);
++        case IqType::IQ2_XS: return submit<IqType::IQ2_XS, Rows>(ctx, list, op);
++        case IqType::IQ2_S: return submit<IqType::IQ2_S, Rows>(ctx, list, op);
++        case IqType::IQ3_XXS: return submit<IqType::IQ3_XXS, Rows>(ctx, list, op);
++        case IqType::IQ3_S: return submit<IqType::IQ3_S, Rows>(ctx, list, op);
++    }
++    throw AurexException("Unsupported IQ encoding");
++}
++} // namespace
++
++void append_iq_xmx_l0(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
++    constexpr int limit = std::numeric_limits<int>::max();
++    if (!op.arena || !op.offsets || !op.tables || !op.x || !op.out || op.groups <= 0 ||
++        op.n <= 0 || op.n%8 || op.k <= 0 || op.k > limit-256 || op.k%256 || op.m <= 0 || (op.m != 1 && op.m%8) ||
++        op.m > limit/op.k || op.groups > limit/op.m/op.n ||
++        (op.input_stride != 0 && op.input_stride < op.m * op.k))
++        throw AurexException("Invalid IQ XMX arguments");
++    if (op.m == 1) dispatch<1>(ctx, list, op);
++    else dispatch<8>(ctx, list, op);
++}
++
++void iq_xmx(Context& ctx, const IqProduct& op) {
++    append_iq_xmx_l0(ctx, nullptr, op);
++}
++namespace {
++struct SwiGlu {
++    const float* gate_up;
++    bf16* hidden;
++    int width;
++    void operator()(sycl::nd_item<1> it) const {
++        const int i = int(it.get_global_linear_id());
++        const int j = i + (i/width)*width;
++        const float gate = gate_up[j];
++        hidden[i] = bf16(gate * gate_up[j+width] / (1.f + sycl::exp(-gate)));
++    }
++};
++
++struct Merge {
++    const float* products;
++    const float* weights;
++    float* output;
++    int groups, width;
++    void operator()(sycl::nd_item<1> it) const {
++        const int i = int(it.get_global_linear_id());
++        float sum = 0.f;
++        for (int g = 0; g < groups; ++g) sum += products[g*width+i] * weights[g];
++        output[i] = sum;
++    }
++};
++
++template<class Kernel, class... Args>
++void elementwise(Context& ctx, ze_command_list_handle_t list, const char* key,
++                 int count, Kernel op, Args... args) {
++    const uint32_t wg = count%128 == 0 ? 128 : 8;
++    if (!list) {
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(count, wg), op);
++        return;
++    }
++    const auto& entry = ctx.kernel_registry().get_or_load<Kernel>(ctx, key, sizeof...(Args));
++    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException("IQ register spill");
++    auto kernel = entry.ze_kernel;
++    uint32_t index = 0;
++    auto set = [&](auto v) {
++        ze_check(zeKernelSetArgumentValue(kernel, index++, sizeof(v), &v), key);
++    };
++    (set(args), ...);
++    ze_check(zeKernelSetGroupSize(kernel, wg, 1, 1), key);
++    ze_group_count_t grid{uint32_t(count) / wg, 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(list, kernel, &grid, nullptr, 0, nullptr), key);
++}
++
++void check_groups(int groups, int width) {
++    if (width <= 0 || width%8 || groups <= 0 || groups > std::numeric_limits<int>::max()/2/width)
++        throw AurexException("Invalid IQ activation dimensions");
++}
++} // namespace
++
++void append_iq_swiglu_l0(Context& ctx, ze_command_list_handle_t list, const float* gu,
++                         bf16* hidden, int groups, int width) {
++    check_groups(groups, width);
++    if (!gu || !hidden) throw AurexException("Invalid IQ activation buffers");
++    elementwise(ctx, list, "iq_swiglu", groups*width, SwiGlu{gu, hidden, width}, gu, hidden, width);
++}
++
++void append_iq_merge_l0(Context& ctx, ze_command_list_handle_t list, const float* products,
++                        const float* weights, float* out, int groups, int width) {
++    check_groups(groups, width);
++    if (!products || !weights || !out) throw AurexException("Invalid IQ merge buffers");
++    elementwise(ctx, list, "iq_merge", width, Merge{products, weights, out, groups, width},
++                products, weights, out, groups, width);
++}
++} // namespace aurex
+diff --git a/tests/test_iq_xmx.cpp b/tests/test_iq_xmx.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7bfb96b69e97af464d4f8e88535273851b82360
+--- /dev/null
++++ b/tests/test_iq_xmx.cpp
+@@ -0,0 +1,116 @@
++#include "aurex/ops_iq.hpp"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstring>
++#include <iostream>
++#include <memory>
++
++
++using namespace aurex;
++
++namespace {
++template<class T> auto shared(Context& ctx, size_t count) {
++    auto release = [&ctx](T* ptr) { sycl::free(ptr, ctx.sycl_queue()); };
++    auto* p = sycl::aligned_alloc_shared<T>(64, count, ctx.sycl_queue());
++    if (!p) throw std::bad_alloc();
++    return std::unique_ptr<T[], decltype(release)>(p, release);
++}
++
++struct Format {
++    IqType type;
++    int bytes;
++    float multiplier;
++};
++
++void check(Context& ctx, const IqCodebooks* tables, Format f, int m) {
++    constexpr int groups = 2, n = 32, k = 512;
++    const int blocks = f.type == IqType::Q8_0 ? 16 : 2;
++    auto w = shared<uint8_t>(ctx, groups*n*blocks*f.bytes);
++    auto offsets = shared<uint64_t>(ctx, groups);
++    auto x = shared<bf16>(ctx, groups*m*k);
++    auto y = shared<float>(ctx, groups*m*n);
++    std::memset(w.get(), 0, groups*n*blocks*f.bytes);
++    offsets[0] = n*blocks*f.bytes;
++    offsets[1] = 0;
++    for (int row = 0; row < groups*n; ++row) {
++        for (int b = 0; b < blocks; ++b) {
++            auto* block = w.get() + (row*blocks+b)*f.bytes;
++            const uint16_t scale = std::bit_cast<uint16_t>(f16((row%13+1+b)/16.f));
++            if (f.type == IqType::Q8_0) {
++                for (int j = 0; j < 32; ++j) block[2+j] = uint8_t(j%8-4);
++            }
++            if (f.type == IqType::IQ1_M) {
++                for (int i = 0; i < 4; ++i) block[49+2*i] = ((scale >> (i*4)) & 15) << 4;
++            } else std::memcpy(block, &scale, 2);
++        }
++    }
++    for (int i = 0; i < groups*m*k; ++i) x[i] = bf16(((i*37)%29-14)/16.f);
++    IqProduct op{w.get(), offsets.get(), tables, x.get(), y.get(), groups, m, n, k,
++                 m == 1 ? 0 : m*k, f.type};
++    for (bool native : {false, true}) {
++        std::fill_n(y.get(), groups*m*n, NAN);
++        if (!native) {
++            iq_xmx(ctx, op);
++            ctx.sycl_queue().wait_and_throw();
++        } else {
++            ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
++            desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
++            ze_command_list_handle_t list{};
++            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &list), "IQ list");
++            append_iq_xmx_l0(ctx, list, op);
++            ze_check(zeCommandListClose(list), "IQ close");
++            ctx.execute_command_list(list, true);
++            ze_check(zeCommandListDestroy(list), "IQ destroy");
++        }
++        for (int g = 0; g < groups; ++g) {
++            for (int r = 0; r < m; ++r) {
++                for (int col = 0; col < n; ++col) {
++                    float sum = 0;
++                    for (int i = 0; i < k; ++i) {
++                        const int channel = (1-g)*n + col;
++                        const float scale = (channel%13+1+i/(k/blocks))/16.f;
++                        const bool iq3 = f.type == IqType::IQ3_S || f.type == IqType::IQ3_XXS;
++                        float grid = float(i % (iq3 ? 4 : 8) + 1);
++                        if (f.type == IqType::Q8_0) grid = float(i%8 - 4);
++                        if (f.type == IqType::IQ1_M) grid = i%8 - 4 + 0.125f;
++                        sum += float(x[g*op.input_stride+r*k+i]) * float(bf16(scale*f.multiplier*grid));
++                    }
++                    const float actual = y[(g*m+r)*n+col];
++                    if (!std::isfinite(actual) || std::abs(actual - sum) > 1.e-4f) {
++                        std::cerr << "format=" << int(f.type) << " M=" << m << " group=" << g
++                                  << " row=" << r << " col=" << col << " native=" << native
++                                  << " expected=" << sum << " got=" << actual << '\n';
++                        throw std::runtime_error("IQ XMX mismatch");
++                    }
++                }
++            }
++        }
++    }
++}
++} // namespace
++
++int main() try {
++    Context ctx;
++    auto tables = shared<IqCodebooks>(ctx, 1);
++    std::memset(tables.get(), 0, sizeof(IqCodebooks));
++    tables[0].iq1[0] = 0x03020100fffefdfcULL;
++    tables[0].iq2xxs[0] = tables[0].iq2xs[0] = tables[0].iq2s[0] = 0x0807060504030201ULL;
++    // IQ3 indices and high bits are zero in both halves.
++    tables[0].iq3xxs[0] = tables[0].iq3s[0] = 0x04030201;
++    constexpr Format formats[] = {{IqType::Q8_0,34,1}, {IqType::IQ1_M,56,1}, {IqType::IQ2_XXS,66,0.125f},
++        {IqType::IQ2_XS,74,0.125f}, {IqType::IQ2_S,82,0.125f},
++        {IqType::IQ3_XXS,98,0.25f}, {IqType::IQ3_S,110,1}};
++    for (const auto f : formats) {
++        for (int m : {1, 8, 16}) check(ctx, tables.get(), f, m);
++    }
++    bool rejected = false;
++    try { iq_xmx(ctx, IqProduct{}); } catch (const AurexException&) { rejected = true; }
++    if (!rejected) throw std::runtime_error("Accepted empty IQ product");
++    ctx.dump_kernel_diagnostics();
++    return 0;
++} catch (const std::exception& ex) {
++    std::cerr << ex.what() << '\n';
++    return 1;
++}

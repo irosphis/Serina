@@ -10,10 +10,12 @@ class Qwen4Exp {
 public:
     static constexpr size_t Layers = 40, Hidden = 2048, Experts = 256, Used = 8, Intermediate = 512;
     using Vector = std::array<float, Hidden>;
-    struct Result {
+    struct Route {
         std::array<size_t, Used> ids;
         std::array<float, Used> weights;
         float sharedGate;
+    };
+    struct Result : Route {
         Vector output;
     };
     struct Projections {
@@ -34,6 +36,9 @@ public:
     const Layer& GetLayer(size_t layer) const { return layers.at(layer); }
     // History is oldest first and includes the current token. Only the last three ids matter.
     Vector LookupNgram(const int* history, size_t count) const;
+    using Scores = std::array<float, Experts + 1>; // shared gate logit is last
+    static Route SelectExperts(const Scores& scores);
+    Route SelectExperts(size_t layer, const Vector& input) const;
     Result ForwardMoe(size_t layer, const Vector& input) const;
 
 private:

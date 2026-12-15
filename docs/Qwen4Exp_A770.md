@@ -8,7 +8,7 @@
 
 ## Serina local fork
 
-Serina builds this repository directly with the oneAPI toolchain on NixOS. Native Qwen4Exp text generation still loads the pinned BNB NF4 safetensors. The [deployed GSQ-RCO service](gsq325.md) uses llama.cpp. The native GSQ CPU implementation below covers loading, n-gram lookup and individual MoE sublayers. It has no attention, recurrent state, MTP or GPU decode path. There is no matched generation performance comparison yet.
+Serina builds this repository directly with the oneAPI toolchain on NixOS. Native Qwen4Exp text generation still loads the pinned BNB NF4 safetensors. The [deployed GSQ-RCO service](gsq325.md) uses llama.cpp. The native GSQ implementation covers loading, n-gram lookup and individual MoE sublayers on CPU and Arc. Integration with attention, recurrent state and MTP is pending. There is no matched generation performance comparison yet.
 
 With the 40-layer 35B geometry, the 10 full-attention layers have 2 KV heads with 256 elements each. INT8 K and V use one FP32 scale per head. The full host KV payload is 1,300 MiB at 128K and 2,600 MiB at 256K. With 16,384 resident tokens and compressed indexer keys, growth on device in the session planner is 80 MiB for compressed keys and 1.25 MiB for block maps. This excludes weights, temporary buffers, the driver and additional sessions. [SessionMemoryTests](../tests/inference/SessionMemoryTests.cpp) checks the plan without allocating a model. The NF4 launcher retains 128K by default. The 256K option is covered by request-budget and memory tests only.
 
@@ -46,6 +46,16 @@ SERINA_ROOT="$PWD" .local/native-env/bin/serina-arc -ec '
     cmake -S /serina-src -B native/build -USERINA_GGML_INCLUDE_DIR -USERINA_GGML_BASE_LIBRARY
 '
 ```
+
+### Native GSQ MoE on DG2
+
+The [Aurex extension](../tools/aurex/iq.patch) adds grouped XMX multiplication for the six routed IQ encodings and the shared Q8_0 expert. Each subgroup owns eight output channels. Each lane decodes 16 weights into the packed BF16 operand for a 16-wide matrix multiply with FP32 accumulation. Single-token dispatch splits K across 16 subgroups and combines the partial sums through 512 B of local memory. The eight-row tile handles multiples of eight. The eager SYCL and recorded Level Zero paths use the same kernels.
+
+[`ArcMoeLayer`](../src/models/gsq/ArcMoe.cpp) records two command lists. The first evaluates all 257 router logits in FP32. The host chooses the top eight, normalizes their probabilities, computes the shared gate, and reserves all hits before replacing any slots. Each miss copies only one expert's native gate, up and down blocks into a pinned staging buffer. The copy engine finishes uploads before the second list consumes the updated byte offsets. The second list runs the two gate/up products, SiLU gating, two down products and weighted reduction. One workspace serves a serialized stream. The layer-local LRU supports 8 through 256 slots, with a stride derived from the three actual encodings. All 10,240 routed experts occupy 11.277 GiB before routers, shared weights, KV and workspace.
+
+`bash serina.sh test-aurex` exercises the seven formats with 1, 8 and 16 input rows. `bash serina.sh gsq-arc` tests two inputs per real layer and replays the first after eviction. With eight slots, the 163,840 outputs had maximum absolute error 8.35 × 10⁻⁵ and relative L2 error 2.30 × 10⁻⁵ versus a CPU reference with the same BF16 rounding boundaries. Relative L2 error versus the original FP32 path was 0.0030 on the first input. Across 600 slot evictions, the first input replayed identically in all 40 layers. Kernel diagnostics reported zero spill and private memory.
+
+On the local A770 with the API idle, a paired 12-repeat test reduced mean hot FFN time from 1.060 to 0.929 ms with split K. Moving the router projection to GPU reduced it from 0.946 to 0.705 ms in a separate pair. A longer `--bench` run with 256 repeats per layer averaged 0.399 ms hot and 1.456 ms when changing inputs. Board power averaged 75.6 W and temperature peaked at 52 °C over the 7.8-second run including CPU comparisons. The process used at most 25.4 MiB of sampled resident VRAM because the test destroys each layer before loading the next. These are isolated FFN measurements with synthetic routes, independent of the service's context limit and end-to-end throughput.
 
 ## 1. Hardware & Model Overview
 

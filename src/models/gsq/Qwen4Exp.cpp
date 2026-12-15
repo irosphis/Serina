@@ -120,32 +120,45 @@ Qwen4Exp::Vector Qwen4Exp::LookupNgram(const int* history, size_t count) const {
     return result;
 }
 
-Qwen4Exp::Result Qwen4Exp::ForwardMoe(size_t layer, const Vector& input) const {
+Qwen4Exp::Route Qwen4Exp::SelectExperts(size_t layer, const Vector& input) const {
     const auto& w = GetLayer(layer);
     Vector scratch;
-    std::array<float, Experts> scores;
+    Scores scores;
+    for (size_t i = 0; i < Experts; ++i) scores[i] = dot(*w.router, i, input, scratch);
+    scores.back() = dot(*w.sharedRouter, 0, input, scratch);
+    return SelectExperts(scores);
+}
+
+Qwen4Exp::Route Qwen4Exp::SelectExperts(const Scores& scores) {
     std::array<size_t, Experts> order;
     std::iota(order.begin(), order.end(), size_t{0});
     for (size_t i = 0; i < Experts; ++i) {
-        scores[i] = dot(*w.router, i, input, scratch);
         if (!std::isfinite(scores[i])) throw std::runtime_error("Non-finite GSQ router score");
     }
     std::partial_sort(order.begin(), order.begin() + Used, order.end(), [&](size_t a, size_t b) {
         return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
     });
     // Top-k followed by renormalization is softmax over just the selected logits.
-    Result result{};
+    Route result{};
     float total = 0;
     for (size_t i = 0; i < Used; ++i) {
         result.ids[i] = order[i];
         result.weights[i] = std::exp(scores[order[i]] - scores[order[0]]);
         total += result.weights[i];
     }
+    for (float& weight : result.weights) weight /= total;
+    if (!std::isfinite(scores.back())) throw std::runtime_error("Non-finite GSQ shared gate");
+    result.sharedGate = sigmoid(scores.back());
+    return result;
+}
+
+Qwen4Exp::Result Qwen4Exp::ForwardMoe(size_t layer, const Vector& input) const {
+    const auto& w = GetLayer(layer);
+    Vector scratch;
+    Result result{SelectExperts(layer, input), {}};
     for (size_t i = 0; i < Used; ++i) {
-        result.weights[i] /= total;
         add_expert(w.routed, result.ids[i], result.weights[i], input, result.output, scratch);
     }
-    result.sharedGate = sigmoid(dot(*w.sharedRouter, 0, input, scratch));
     add_expert(w.shared, 0, result.sharedGate, input, result.output, scratch);
     return result;
 }

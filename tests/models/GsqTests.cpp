@@ -1,4 +1,5 @@
 #include "models/gsq/Gguf.hpp"
+#include "models/gsq/ExpertSlots.hpp"
 #include "models/Qwen4ExpNgram.hpp"
 
 #include <algorithm>
@@ -176,6 +177,24 @@ void test_reader() {
     bad({});
 }
 
+void test_slots() {
+    rejects([] { ExpertSlots tooFew(7); });
+    rejects([] { ExpertSlots tooMany(257); });
+    ExpertSlots cache(9);
+    auto initial = cache.Reserve({0,1,2,3,4,5,6,7});
+    check(initial.evictions == 0 && std::count(initial.upload.begin(), initial.upload.end(), true) == 8, "Empty slots");
+    auto next = cache.Reserve({8,1,2,3,4,5,6,7});
+    check(next.upload[0] && next.evictions == 0, "Free slot");
+    // 0 is oldest, but it is required by the last rank. Evict 7 instead.
+    auto update = cache.Reserve({9,1,2,3,4,5,6,0});
+    check(update.evictions == 1 && update.upload[0] && !update.upload[7]
+          && update.slots[7] == initial.slots[0] && update.slots[0] == initial.slots[7], "Route protection");
+    rejects([&] { cache.Reserve({0,1,2,3,4,5,6,6}); });
+    rejects([&] { cache.Reserve({256,1,2,3,4,5,6,7}); });
+    auto warm = cache.Reserve({0,6,5,4,3,2,1,9});
+    check(!warm.evictions && std::count(warm.upload.begin(), warm.upload.end(), true) == 0, "Reordered hot route");
+}
+
 void test_ngram() {
     const int tokens[] = {5, 7, 9, 1};
     const int64_t mul[] = {1, 2, 4};
@@ -195,6 +214,7 @@ int main() try {
     test_blocks();
     test_reader();
     test_ngram();
+    test_slots();
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

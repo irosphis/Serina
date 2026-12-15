@@ -44,17 +44,33 @@ inference_defaults() {
     [[ $SERINA_TPS =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'SERINA_TPS 应为 0 到 999 的整数'
 }
 
-get_source() {
-    local name=$1 rev=$2 target=".local/src/$1"
+prepare_aurex() {
+    local rev=2bf313bc19fcb9e22e2b7b07d41be8272e456a5c target=.local/src/Aurex
+    local patch="$PWD/tools/aurex/iq.patch"
     if [[ ! -e $target/.git ]]; then
         git init --quiet "$target"
-        git -C "$target" remote add origin "https://github.com/Blackwood416/$name.git"
+        git -C "$target" remote add origin "https://github.com/Blackwood416/Aurex.git"
     fi
     if ! git -C "$target" rev-parse --verify -q HEAD >/dev/null; then
         git -C "$target" fetch --depth=1 origin "$rev"
         git -C "$target" checkout --detach "$rev"
     fi
-    [[ $(git -C "$target" rev-parse HEAD) == "$rev" ]] || fail "Unexpected revision in $target"
+    # Accept the same tracked changes in a local Aurex fork or on a clean upstream checkout.
+    if [[ $(git -C "$target" rev-parse HEAD) != "$rev" ]]; then
+        git -C "$target" diff --binary --full-index "$rev" HEAD | cmp -s - "$patch" ||
+            fail "Unexpected Aurex revision in $target"
+    fi
+    if ! git -C "$target" apply --reverse --check "$patch" 2>/dev/null; then
+        git -C "$target" diff --quiet "$rev" -- || fail "Check local changes in $target before updating Aurex"
+        git -C "$target" apply --check "$patch"
+        git -C "$target" apply "$patch"
+    fi
+}
+
+arc_test_lock() {
+    mkdir -p .local/src/Aurex/ops/out
+    exec 8>.local/src/Aurex/ops/out/gpu_lease.lock
+    flock -w 180 8 || fail '另一个 GPU 测试仍在运行'
 }
 
 arc() {
@@ -97,7 +113,7 @@ case "${1:-help}" in
         arc sycl-ls
         ;;
     build)
-        get_source Aurex 2bf313bc19fcb9e22e2b7b07d41be8272e456a5c
+        prepare_aurex
         native_env
         arc bash -ec '
             cd /serina
@@ -105,7 +121,7 @@ case "${1:-help}" in
                 -DAILA_AUREX_DIR=/serina/src/Aurex \
                 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
                 -DAILA_SYCL_AOT_DG2=ON -DAILA_SYCL_DEVICE_CODE_SPLIT=per_source
-            cmake --build native/build --target Aila SerinaGsqCheck --parallel "${SERINA_JOBS:-3}"'
+            cmake --build native/build --target Aila SerinaGsqCheck AilaGsqArcTests --parallel "${SERINA_JOBS:-3}"'
         ;;
     api-build)
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
@@ -114,19 +130,38 @@ case "${1:-help}" in
         ;;
     test|test-cpu|test-native)
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
-        [[ $1 == test-cpu ]] || select_gpu
+        if [[ $1 != test-cpu ]]; then select_gpu; arc_test_lock; fi
         arc bash /serina-src/tools/test-native.sh "$1"
+        ;;
+    test-aurex)
+        prepare_aurex
+        select_gpu
+        arc_test_lock
+        arc bash -ec '
+            cd /serina
+            cmake -S src/Aurex -B native/aurex -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+                -DAUREX_BUILD_TESTS=ON -DAUREX_BUILD_BENCH=OFF \
+                -DAUREX_SYCL_AOT_DG2=ON -DAUREX_SYCL_DEVICE_CODE_SPLIT=per_source
+            cmake --build native/aurex --parallel "${SERINA_JOBS:-3}"
+            ctest --test-dir native/aurex --output-on-failure --no-tests=error --timeout 180'
         ;;
     fetch) exec python3 -I tools/fetch.py model --jobs "${SERINA_DOWNLOAD_JOBS:-8}" ;;
     fetch-draft) exec python3 -I tools/fetch.py dflash2 ;;
     gsq-env) exec bash tools/gsq-env.sh ;;
     gsq-fetch) exec python3 -I tools/gsq-fetch.py ;;
     gsq-verify) exec python3 -I tools/gsq-fetch.py --verify ;;
-    gsq-check)
-        [[ -x .local/native/build/SerinaGsqCheck ]] || fail '请先运行 bash serina.sh build'
+    gsq-check|gsq-arc)
+        check_bin=SerinaGsqCheck
+        if [[ $1 == gsq-arc ]]; then
+            select_gpu
+            arc_test_lock
+            check_bin=AilaGsqArcTests
+        fi
+        [[ -x .local/native/build/$check_bin ]] || fail '请先运行 bash serina.sh build'
         shift
         mapfile -t shards < <(cut -d' ' -f3 tools/gsq.lock)
-        arc /serina/native/build/SerinaGsqCheck "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
+        arc "/serina/native/build/$check_bin" "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
         ;;
     gsq-status) exec python3 -I tools/gsq-switch.py status ;;
     gsq-enable) exec python3 -I tools/gsq-switch.py gsq325 ;;
@@ -215,6 +250,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-status|gsq-enable|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..39] [--bench]|gsq-status|gsq-enable|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac
