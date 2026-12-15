@@ -913,9 +913,13 @@ void TestHighRateEventPumping() {
     const auto model = h.Load();
     const auto session = h.Create(model);
     constexpr uint32_t kTokens = 100;
+    // Submit pumps both queues while waiting for Accepted. Hold the fake
+    // backend until the timed reader owns the event stream from sequence 1.
+    h.counters->step.Block();
     const auto request = h.Submit(session, kTokens);
 
     const auto start = Clock::now();
+    h.counters->step.Open();
     uint64_t receivedTokens = 0;
     uint64_t acked = 0;
     bool terminalSeen = false;

@@ -5,6 +5,7 @@
 #include "models/Qwen4ExpPle.hpp"
 #include "ops/QsaIndexerOps.hpp"
 #include "utils/SafeTensors.hpp"
+#include "utils/ModelSpec.hpp"
 #include "utils/EnvUtils.hpp"
 
 #include <algorithm>
@@ -1160,42 +1161,20 @@ void test_supports_interior_checkpoint_whitelist(Context& ctx) {
     std::cout << "[PASS] X2 interior checkpoint eligibility\n";
 }
 
-std::optional<ModelWeights>& shared_real_model_weights_slot() {
-    static std::optional<ModelWeights> s_weights;
-    return s_weights;
-}
-
-ModelWeights& get_shared_real_model_weights(Context& ctx, const std::string& model_dir) {
-    auto& s_weights = shared_real_model_weights_slot();
-    static std::string s_dir;
-    if (!s_weights || s_dir != model_dir) {
-        s_weights.emplace(LoadModelWeightsLazy(model_dir, &ctx));
-        s_dir = model_dir;
-    }
-    return *s_weights;
-}
-
-void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
-        expect(!pleOnly, "--ple-only requires a real model");
-        std::cout << "[Test] Real model directory " << model_dir << " not found, skipping real model tests.\n";
-        return;
-    }
-
-    std::cout << "[Test] Loading real model lazy index from " << model_dir << "...\n";
-    ModelWeights& weights = get_shared_real_model_weights(ctx, model_dir);
-
+void test_real_model_ple_and_cache(Context& ctx, ModelWeights& weights, const Qwen4ExpTextConfig& cfg) {
     // 1. Verify PLE indexing on real model
     Qwen4ExpPle ple;
     std::string ple_err;
-    bool ple_ok = ple.init(ctx, weights, /*ple_layer_id=*/1, /*max_tokens=*/128, 1e-6f, &ple_err);
+    bool ple_ok = ple.init(ctx, weights, /*ple_layer_id=*/1, /*max_tokens=*/128, 1e-6f, &ple_err, cfg.ple_embed_dim);
     expect(ple_ok, "real model ple.init failed: " + ple_err);
 
     expect(ple.layer_multipliers()[0] == 23703573157769LL, "real model layer_multipliers[0] mismatch");
     expect(ple.layer_multipliers()[1] == 20109073645365LL, "real model layer_multipliers[1] mismatch");
     expect(ple.layer_multipliers()[2] == 8052911324071LL, "real model layer_multipliers[2] mismatch");
-    expect(ple.ngram_heads_vocab_sizes()[0] == 20000003LL, "real model vocab_sizes[0] mismatch");
+    const int hcWidth = cfg.hc_count * cfg.hidden_size;
+    expect(ple.hc_hidden_size() == hcWidth, "real model PLE hidden width mismatch");
+    const int64_t firstVocab = cfg.hidden_size == 2048 ? 10000019LL : 20000003LL;
+    expect(ple.ngram_heads_vocab_sizes()[0] == firstVocab, "real model vocab_sizes[0] mismatch");
     expect(ple.ngram_heads_offsets()[0] == 0LL, "real model offsets[0] mismatch");
 
     std::cout << "[PASS] Real model PLE initialized successfully. 128 shards indexed.\n";
@@ -1209,10 +1188,10 @@ void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false
 
         std::vector<int> test_tokens(rows);
         for (int i = 0; i < rows; ++i) test_tokens[i] = (i + 1) * 101;
-        Tensor hidden_dev = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::bf16);
-        Tensor out_fwd = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::bf16);
-        Tensor out_pipe = Tensor::allocate(ctx, {rows, Qwen4ExpPle::HC_HIDDEN_SIZE}, aila::DType::bf16);
-        std::vector<bf16> hidden_h(rows * Qwen4ExpPle::HC_HIDDEN_SIZE, bf16(0.02f));
+        Tensor hidden_dev = Tensor::allocate(ctx, {rows, hcWidth}, aila::DType::bf16);
+        Tensor out_fwd = Tensor::allocate(ctx, {rows, hcWidth}, aila::DType::bf16);
+        Tensor out_pipe = Tensor::allocate(ctx, {rows, hcWidth}, aila::DType::bf16);
+        std::vector<bf16> hidden_h(rows * hcWidth, bf16(0.02f));
         ctx.memcpy_h2d(hidden_dev.data(), hidden_h.data(), hidden_h.size() * sizeof(bf16));
 
         // Legacy forward
@@ -1237,8 +1216,8 @@ void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false
             ctx.set_allocation_limits(deviceLimit, hostLimit);
             expect(ctx.device_allocation_count() == allocations, "PLE decode allocated USM");
         }
-        std::vector<bf16> fwd_res(rows * Qwen4ExpPle::HC_HIDDEN_SIZE);
-        std::vector<bf16> pipe_res(rows * Qwen4ExpPle::HC_HIDDEN_SIZE);
+        std::vector<bf16> fwd_res(rows * hcWidth);
+        std::vector<bf16> pipe_res(rows * hcWidth);
         ctx.memcpy_d2h(fwd_res.data(), out_fwd.data(), fwd_res.size() * sizeof(bf16));
         ctx.memcpy_d2h(pipe_res.data(), out_pipe.data(), pipe_res.size() * sizeof(bf16));
 
@@ -1266,14 +1245,14 @@ void test_real_model_ple_and_cache_if_present(Context& ctx, bool pleOnly = false
         tokens[63]=Qwen4ExpPle::EOS_TOKEN_ID;
         Qwen4ExpPleState serial, ahead;
         ple.init_state(ctx,serial); ple.init_state(ctx,ahead);
-        auto hidden=Tensor::allocate(ctx,{65,Qwen4ExpPle::HC_HIDDEN_SIZE},aila::DType::bf16);
-        auto output=Tensor::allocate(ctx,{65,Qwen4ExpPle::HC_HIDDEN_SIZE},aila::DType::bf16);
+        auto hidden=Tensor::allocate(ctx,{65,hcWidth},aila::DType::bf16);
+        auto output=Tensor::allocate(ctx,{65,hcWidth},aila::DType::bf16);
         ctx.queue().fill(hidden.data_as<bf16>(),bf16(.02f),hidden.numel()).wait_and_throw();
         std::array<std::vector<bf16>,3> reference;
         int pos=0;
         for (int i=0;i<3;++i) {
             ple.forward(ctx,serial,tokens.data()+pos,counts[i],hidden.data_as<bf16>(),output.data_as<bf16>());
-            reference[i].resize(size_t(counts[i])*Qwen4ExpPle::HC_HIDDEN_SIZE);
+            reference[i].resize(size_t(counts[i])*hcWidth);
             ctx.memcpy_d2h(reference[i].data(),output.data(),reference[i].size()*sizeof(bf16));
             pos+=counts[i];
         }
@@ -1539,18 +1518,9 @@ void test_qsa_causal_prefill_append_chunk(Context& ctx) {
     std::cout << "[PASS] QSA append chunk uses per-query causal prefixes across visible lengths 2051..2054, including incomplete tails.\n";
 }
 
-void test_real_model_qsa_indexer_weights_if_present(Context& ctx) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
-        std::cout << "[Test] Real model directory " << model_dir << " not found, skipping real model QSA indexer tests.\n";
-        return;
-    }
-
-    std::cout << "[Test] Verifying QSA Indexer weights on real model from " << model_dir << "...\n";
-    ModelWeights& weights = get_shared_real_model_weights(ctx, model_dir);
-
+void test_real_model_qsa_indexer_weights(ModelWeights& weights, const Qwen4ExpTextConfig& cfg) {
     int verified_layers = 0;
-    for (int l = 0; l < 48; ++l) {
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         if ((l + 1) % 4 != 0) continue; // Skip linear attention layers
 
         std::string prefix = "model.language_model.layers." + std::to_string(l) + ".";
@@ -1564,7 +1534,7 @@ void test_real_model_qsa_indexer_weights_if_present(Context& ctx) {
 
         auto qk_info = weights.host_view(qk_name);
         expect(qk_info.valid(), "Invalid host view for " + qk_name);
-        expect(qk_info.shape.size() == 2 && qk_info.shape[0] == 640 && qk_info.shape[1] == 2560,
+        expect(qk_info.shape.size() == 2 && qk_info.shape[0] == 640 && qk_info.shape[1] == cfg.hidden_size,
                "Shape mismatch for " + qk_name);
 
         auto qn_info = weights.host_view(qn_name);
@@ -1577,20 +1547,11 @@ void test_real_model_qsa_indexer_weights_if_present(Context& ctx) {
 
         verified_layers++;
     }
-    expect(verified_layers == 12, "Expected 12 full attention layers with QSA indexers, verified: " + std::to_string(verified_layers));
-    std::cout << "[PASS] Verified all 12 QSA Indexer weight tensors (index_qk_proj [640, 2560], q_layernorm [128], k_layernorm [128]).\n";
+    expect(verified_layers == cfg.num_hidden_layers / 4, "QSA indexer layer count mismatch");
+    std::cout << "[PASS] Verified " << verified_layers << " QSA indexers at width " << cfg.hidden_size << "\n";
 }
 
-void test_real_model_qsa_indexer_fixture(Context& ctx) {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/model.safetensors.index.json")) {
-        std::cout << "[Test] Real model directory " << model_dir << " not found, skipping real model QSA fixture test.\n";
-        return;
-    }
-
-    std::cout << "[Test] Running real-checkpoint layer 11 QSA indexer fixture test (F4 precision & margin audit)...\n";
-    ModelWeights& weights = get_shared_real_model_weights(ctx, model_dir);
-
+void test_real_model_qsa_indexer_fixture(Context& ctx, ModelWeights& weights) {
     const std::string prefix = "model.language_model.layers.11.";
     const std::string qk_name = prefix + "self_attn.indexer.index_qk_proj.weight";
     const std::string qn_name = prefix + "self_attn.indexer.q_layernorm.weight";
@@ -2970,18 +2931,23 @@ int main(int argc, char** argv) {
             std::cout << "AilaQwen4ExpModuleTests: GDN GRAPH STATE PASSED\n";
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--ple-only") {
-            test_real_model_ple_and_cache_if_present(ctx, true);
-            shared_real_model_weights_slot().reset();
-            std::cout << "AilaQwen4ExpModuleTests: PLE PASSED\n";
-            return 0;
-        }
-        if (argc == 2 && std::string(argv[1]) == "--real-model") {
-            test_real_model_ple_and_cache_if_present(ctx);
-            test_real_model_qsa_indexer_weights_if_present(ctx);
-            test_real_model_qsa_indexer_fixture(ctx);
-            shared_real_model_weights_slot().reset();
-            std::cout << "AilaQwen4ExpModuleTests: REAL MODEL PASSED\n";
+        const bool pleOnly = argc == 2 && std::string(argv[1]) == "--ple-only";
+        if (pleOnly || (argc == 2 && std::string(argv[1]) == "--real-model")) {
+            const auto directory = resolve_qwen4exp_model_dir();
+            ModelSpec spec;
+            std::string error;
+            if (!aila::modelspec::load_from_dir(directory, spec, &error))
+                throw std::runtime_error("Real model configuration: " + error);
+            const auto& cfg = spec.qwen4exp_text;
+            expect(is_exact_qwen4exp_text_spec(cfg), "Expected a supported Qwen4Exp checkpoint");
+            // The lazy tensors must be released before ctx, including on a failed assertion.
+            auto weights = LoadModelWeightsLazy(directory, &ctx);
+            test_real_model_ple_and_cache(ctx, weights, cfg);
+            if (!pleOnly) {
+                test_real_model_qsa_indexer_weights(weights, cfg);
+                test_real_model_qsa_indexer_fixture(ctx, weights);
+            }
+            std::cout << "AilaQwen4ExpModuleTests: " << (pleOnly ? "PLE" : "REAL MODEL") << " PASSED\n";
             return 0;
         }
         test_decode_pending_mlp_residual(ctx);
@@ -3004,16 +2970,13 @@ int main(int argc, char** argv) {
         test_qsa_complement_selection_513(ctx);
         test_qsa_batched_multi_q_head_attention(ctx);
         test_qsa_pre_indexer_fusion_reentrant(ctx);
-        shared_real_model_weights_slot().reset();
         std::cout << "AilaQwen4ExpModuleTests: ALL PASSED\n";
         return 0;
     } catch (const std::exception& e) {
-        shared_real_model_weights_slot().reset();
         std::cout << "[ERROR CATCH] AilaQwen4ExpModuleTests FAILED: " << e.what() << std::endl;
         std::cerr << "AilaQwen4ExpModuleTests FAILED: " << e.what() << std::endl;
         return 1;
     } catch (...) {
-        shared_real_model_weights_slot().reset();
         std::cout << "[ERROR CATCH] AilaQwen4ExpModuleTests FAILED: unknown exception" << std::endl;
         std::cerr << "AilaQwen4ExpModuleTests FAILED: unknown exception" << std::endl;
         return 1;

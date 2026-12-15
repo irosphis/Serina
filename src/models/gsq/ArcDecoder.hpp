@@ -28,6 +28,9 @@ public:
 
     // Consume one input token. Logits are optional during prompt processing.
     void Step(int token, Logits* logits);
+    // Consume up to four prompt IDs without producing logits. Leave the final
+    // prompt ID to Step or StepGreedy. Returns the number of IDs consumed.
+    size_t Prefill(const int* tokens, size_t count);
     int StepGreedy(int token, Logits& scratch);
     // Consume token, plus an optional verified greedy successor. On rejection
     // return -1 and leave the state and next logits exactly as after Step.

@@ -167,7 +167,7 @@ struct ArcMoeLayer::Impl {
         barrier();
     }
 
-    void AppendResident(const aurex::gsq::List& l) {
+    void LoadResident() {
         if (sharedOffset != Model::Experts * routed.Bytes())
             throw std::logic_error("Expected full expert residency");
         for (size_t offset = 0; offset < Model::Experts; offset += R) {
@@ -179,6 +179,9 @@ struct ArcMoeLayer::Impl {
             if (slots.Reserve(ids).slots != ids) throw std::logic_error("Expected identity slots");
             ws.ctx.copy_sync(Base() + offset * routed.Bytes(), ws.staging.data(), R * routed.Bytes());
         }
+    }
+
+    void AppendResident(const aurex::gsq::List& l) {
         using TV = aurex::TensorView;
         constexpr auto f32 = aurex::DType::F32;
         aurex::detail::append_gemv_f32_l0(
@@ -246,8 +249,11 @@ ArcMoeLayer::ArcMoeLayer(ArcMoeWorkspace& ws, const Model& model, size_t layer, 
     : impl(std::make_unique<Impl>(*ws.impl, model, layer, slots)) {}
 ArcMoeLayer::~ArcMoeLayer() = default;
 Model::Result ArcMoeLayer::Forward(const Model::Vector& input) { return impl->Forward(input); }
+void ArcMoeLayer::LoadResident() { impl->LoadResident(); }
 void ArcMoeLayer::AppendResident(const aurex::gsq::List& l) {
-    impl->AppendResident(l);
+    // Reuse the shared routing and activation buffers after each merge.
+    for (int i = 0; i < l.rows; ++i)
+        impl->AppendResident({l.ctx, l.cmd, l.s + i, l.in + i});
 }
 ArcMoeLayer::Stats ArcMoeLayer::GetStats() const { return impl->stats; }
 } // namespace aila::gsq

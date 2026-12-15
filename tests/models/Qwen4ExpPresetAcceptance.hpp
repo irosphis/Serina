@@ -56,9 +56,12 @@ void test_qwen38_preset_checkpoint(const std::string& directory) {
     Tokenizer tokenizer; expect(tokenizer.load(directory), "R0 tokenizer");
     GenerationConfig config; config.do_sample = false; config.thinking_budget_tokens = 0;
     aila::chat::ChatRequest request; std::string error;
-    expect(aila::chat::parse_chat_request_json(
-        R"([{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Write a short paragraph (about 80 words) describing a sunrise over the ocean."}])",
-        config, request, &error), "R0 request");
+    // Use the 35B tolerance suite's user turn with its native chat template.
+    // Both fixtures exercise exactly 41 positions and the same 37-token checkpoint.
+    const char* messages = backend.hidden_size() == 2048
+        ? R"([{"role":"user","content":"Write a short paragraph (about 80 words) describing a sunrise over the ocean."}])"
+        : R"([{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"Write a short paragraph (about 80 words) describing a sunrise over the ocean."}])";
+    expect(aila::chat::parse_chat_request_json(messages, config, request, &error), "R0 request");
     aila::chat::ChatFormatter formatter; aila::chat::ChatFormatTextResult rendered;
     expect(formatter.render_text(engine.make_chat_format_input(request), true, rendered, &error), "R0 render");
     const auto prompt = tokenizer.encode(rendered.text);

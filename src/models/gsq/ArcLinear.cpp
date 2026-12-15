@@ -34,14 +34,14 @@ struct ArcLinear::Impl {
     Commands commands;
     std::unique_ptr<Commands> pair;
 
-    void Append(ze_command_list_handle_t list, const float* x, float* y, int batch = 1) const {
+    void Append(ze_command_list_handle_t list, const float* x, float* y, int batch = 1, int xs = 0, int ys = 0) const {
         if (width) {
             aurex::append_split_gemv_l0(ws.ctx, list, static_cast<const int8_t*>(weights.base()), x, y,
-                                        matrix.Rows(), matrix.Dims()[0], width, batch);
+                                        matrix.Rows(), matrix.Dims()[0], width, batch, xs, ys);
         } else {
             aurex::append_gguf_gemv_l0(ws.ctx, list, static_cast<aurex::GgufType>(matrix.Type()),
                                        static_cast<const uint8_t*>(weights.base()), x, y, matrix.Rows(),
-                                       matrix.Dims()[0], matrix.Stride(), batch);
+                                       matrix.Dims()[0], matrix.Stride(), batch, xs, ys);
         }
     }
 
@@ -103,7 +103,16 @@ ArcLinear::ArcLinear(ArcLinearWorkspace& ws, const Tensor& matrix, size_t in, si
 ArcLinear::~ArcLinear() = default;
 
 void ArcLinear::Append(const aurex::gsq::List& l, const float* x, float* y) const {
-    impl->Append(l.cmd, x, y);
+    using namespace aurex::gsq;
+    if (l.rows == 1) {
+        impl->Append(l.cmd, x, y);
+    } else {
+        // PLE reads host-staged n-grams. Other inputs and all prompt outputs
+        // live in the corresponding row of the graph scratch array.
+        constexpr int scratchStride = sizeof(Scratch) / sizeof(float);
+        const int inputStride = x == l.in->ngram ? sizeof(Input) / sizeof(float) : scratchStride;
+        impl->Append(l.cmd, x, y, l.rows, inputStride, scratchStride);
+    }
     aurex::ze_check(zeCommandListAppendBarrier(l.cmd, nullptr, 0, nullptr), "GSQ projection barrier");
 }
 

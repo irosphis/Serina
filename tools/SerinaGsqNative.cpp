@@ -41,16 +41,21 @@ std::vector<int> chat(const Tokenizer& t, const std::string& message, bool think
 // Compare the same teacher-forced prefix with the host-managed layer loop.
 // An independent warmup is required because this decoder owns its own state.
 using Checkpoints = std::vector<ArcDecoder::Logits>;
-Checkpoints checkpoints(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+Checkpoints checkpoints(ArcDecoder& decoder, const Tokenizer& tokenizer, bool batched = false) {
     const auto ids = chat(tokenizer, "请只回复数字 42。", false);
     decoder.Reset();
     Checkpoints result;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (i % 8 == 0 || i + 1 == ids.size()) {
-            result.emplace_back();
-            decoder.Step(ids[i], &result.back());
-        } else
-            decoder.Step(ids[i], nullptr);
+    size_t pos = 0;
+    while (pos < ids.size()) {
+        const size_t target = std::min(result.size() * 8, ids.size() - 1);
+        while (pos < target) {
+            if (batched)
+                pos += decoder.Prefill(ids.data() + pos, target - pos);
+            else
+                decoder.Step(ids[pos++], nullptr);
+        }
+        result.emplace_back();
+        decoder.Step(ids[pos++], &result.back());
     }
     return result;
 }
@@ -158,14 +163,15 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     auto start = Clock::now();
     const bool greedy = !verify && (!sampling || !sampling->temperature);
     int winner = -1;
-    for (size_t i = 0; i < ids.size(); ++i) {
+    for (size_t i = 0; i + 1 < ids.size();) {
         if (sampling && cancelled()) return {};
-        if (i + 1 == ids.size() && greedy)
-            winner = decoder.StepGreedy(ids[i], logits);
-        else
-            decoder.Step(ids[i], i + 1 == ids.size() ? &logits : nullptr);
-        if (sampling && (i+1)%64 == 0) std::cout << "prefill" << std::endl;
+        i += decoder.Prefill(ids.data() + i, ids.size() - 1 - i);
+        if (sampling && i % 64 == 0) std::cout << "prefill" << std::endl;
     }
+    if (sampling && cancelled()) return {};
+    if (greedy) winner = decoder.StepGreedy(ids.back(), logits);
+    else decoder.Step(ids.back(), &logits);
+    if (sampling && ids.size() % 64 == 0) std::cout << "prefill" << std::endl;
     const auto promptTime = seconds(start);
     start = Clock::now();
     size_t generated = 0;
@@ -324,7 +330,13 @@ int main(int argc, char** argv) try {
     std::cerr << "Warmup complete\n";
     if (serve) worker(decoder,tokenizer);
     else if (selfTest) {
-        if (opts.resident) compare(reference, checkpoints(decoder, tokenizer));
+        if (opts.resident) {
+            const auto scalar = checkpoints(decoder, tokenizer);
+            compare(reference, scalar);
+            if (scalar != checkpoints(decoder, tokenizer, true))
+                throw std::runtime_error("Four-row prefill changed resident logits");
+            std::cerr << "Prefill exact at " << scalar.size() << " checkpoints\n";
+        }
         const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);
         const auto city = generate(decoder,tokenizer,chat(tokenizer,"法国的首都是哪里？只回答城市名。",false),16);
         if (sum.find("42") == std::string::npos || city.find("巴黎") == std::string::npos)

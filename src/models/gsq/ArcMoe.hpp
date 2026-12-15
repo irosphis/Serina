@@ -36,6 +36,7 @@ public:
     ArcMoeLayer(ArcMoeWorkspace& workspace, const Qwen4Exp& model, size_t layer, size_t slots);
     ~ArcMoeLayer();
     Qwen4Exp::Result Forward(const Qwen4Exp::Vector& input);
+    void LoadResident();
     void AppendResident(const aurex::gsq::List& list);
     Stats GetStats() const;
 

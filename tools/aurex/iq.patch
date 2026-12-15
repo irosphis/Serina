@@ -31,10 +31,10 @@ index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..23791acb1d17a33f18b4572e94ca6b60
      add_test(NAME moe_quant_tests COMMAND test_moe_quant)
 diff --git a/include/aurex/ops_gguf.hpp b/include/aurex/ops_gguf.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb541f5e71352e70fe861a94b3ef460ac5204181
+index 0000000000000000000000000000000000000000..58f4028fdcd772c048b1d12703a82ec723e85dde
 --- /dev/null
 +++ b/include/aurex/ops_gguf.hpp
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +#pragma once
 +
 +#include "aurex/context.hpp"
@@ -45,21 +45,22 @@ index 0000000000000000000000000000000000000000..cb541f5e71352e70fe861a94b3ef460a
 +enum class GgufType : uint32_t { Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, IQ4_XS=23, BF16=30 };
 +
 +// Contiguous [rows,cols] packed weight, input [cols], output [rows].
-+// Batch 2 reuses Q6_K weights for a pair of input vectors. Stride is in bytes. A null list submits on the context's in-order queue.
++// Batch 2 reuses Q6_K weights for a pair of input vectors. Batch 4 reuses Q4_K, Q5_K or BF16 weights for prompt projections.
++// Weight stride is in bytes. The optional vector strides are in floats, zero means contiguous. A null list submits on the context's in-order queue.
 +void append_gguf_gemv_l0(Context& ctx, ze_command_list_handle_t list, GgufType type,
 +                         const uint8_t* packed, const float* x, float* y,
-+                         int rows, int cols, size_t stride, int batch = 1);
++                         int rows, int cols, size_t stride, int batch = 1, int x_stride = 0, int y_stride = 0);
 +// Row-major byte codes followed by FP32 scales for each contiguous group of width elements.
 +// The codes and input vector are aligned to 8 and 32 bytes respectively.
 +void append_split_gemv_l0(Context& ctx, ze_command_list_handle_t list, const int8_t* data, const float* x, float* y,
-+                          int rows, int cols, int width, int batch);
++                          int rows, int cols, int width, int batch, int x_stride = 0, int y_stride = 0);
 +} // namespace aurex
 diff --git a/include/aurex/ops_gsq.hpp b/include/aurex/ops_gsq.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..3594d7ec84c116bba58b47b6eacf79c09714416d
+index 0000000000000000000000000000000000000000..d227a3482d1b91e2d14664c6e937ea3dc820ef61
 --- /dev/null
 +++ b/include/aurex/ops_gsq.hpp
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,64 @@
 +#pragma once
 +#include "aurex/context.hpp"
 +
@@ -89,7 +90,7 @@ index 0000000000000000000000000000000000000000..3594d7ec84c116bba58b47b6eacf79c0
 +    float ring[4][128];
 +};
 +constexpr int Parts = 16;
-+struct Scratch {
++struct alignas(64) Scratch {
 +    float wide[8192], x[2048], norm[8192], lo[260], up[8192], inject[4], result[2048];
 +    float projection[12288], ba[64], qkv[8192], intermediate[4096], q[4096];
 +    float rank[Capacity / 4], iq[512];
@@ -107,6 +108,9 @@ index 0000000000000000000000000000000000000000..3594d7ec84c116bba58b47b6eacf79c0
 +    ze_command_list_handle_t cmd;
 +    Scratch* s;
 +    const Input* in;
++    // Four consecutive prompt rows must start at a multiple of four. Their
++    // KV rows and raw key ring slots are disjoint. Only the last row pools.
++    int rows = 1;
 +    void embed() const;
 +    void greedy(const float* scores, float* maxima, int* ids) const;
 +    void norm(const float* gamma) const;
@@ -185,10 +189,10 @@ index 0000000000000000000000000000000000000000..ad7a0f177becb8feb2bad7c4caef14eb
 +} // namespace aurex
 diff --git a/src/kernels/gguf_gemv.cpp b/src/kernels/gguf_gemv.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb351165c449
+index 0000000000000000000000000000000000000000..a26dc5e7626b86028310a04e0c8ce78d79aa5bb2
 --- /dev/null
 +++ b/src/kernels/gguf_gemv.cpp
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,322 @@
 +// On-disk formats from GGML b13304. See third_party/ggml/LICENSE.
 +#include "aurex/ops_gguf.hpp"
 +#include <sycl/ext/intel/esimd.hpp>
@@ -242,14 +246,16 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +}
 +
 +namespace ev = sycl::ext::intel::esimd;
-+template <bool Five> struct KVec {
++template <bool Five, int Batch> struct KVec {
 +    const uint8_t* w;
 +    const float* x;
 +    float* y;
-+    int cols;
++    int cols, xs, ys;
 +    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
 +        const int row = it.get_global_linear_id();
-+        ev::simd<float, 32> acc = 0;
++        ev::simd<float, 32> acc[Batch];
++#pragma unroll
++        for (int b = 0; b < Batch; ++b) acc[b] = 0;
 +        constexpr ev::properties wp{ev::alignment<16>, ev::cache_hint_L1<ev::cache_hint::streaming>,
 +                                    ev::cache_hint_L2<ev::cache_hint::uncached>};
 +        constexpr ev::properties xp{ev::alignment<16>, ev::cache_hint_L1<ev::cache_hint::cached>,
@@ -266,26 +272,32 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +            for (int g = 0; g < 8; g++) {
 +                int scale = g < 4 ? scales[4 + g] & 63 : (scales[8 + g] & 15) | ((scales[g] >> 6) << 4);
 +                int bias = g < 4 ? scales[8 + g] & 63 : (scales[8 + g] >> 4) | ((scales[4 + g] >> 6) << 4);
-+                auto v = ev::block_load<float, 32>(x + k + 32 * g, xp);
 +                ev::simd<uint8_t, 32> code = (lo.template select<32, 1>(g / 2 * 32).read() >> ((g & 1) * 4)) & 15;
 +                if constexpr (Five) code |= ((hi >> g) & 1) << 4;
-+                acc += (ev::convert<float>(code) * (scale * d) - bias * dm) * v;
++                ev::simd<float, 32> weight = ev::convert<float>(code) * (scale * d) - bias * dm;
++#pragma unroll
++                for (int b = 0; b < Batch; ++b) {
++                    auto v = ev::block_load<float, 32>(x + b * xs + k + 32 * g, xp);
++                    acc[b] += weight * v;
++                }
 +            }
 +        }
-+        y[row] = ev::reduce<float>(acc, std::plus<>());
++#pragma unroll
++        for (int b = 0; b < Batch; ++b)
++            y[b * ys + row] = ev::reduce<float>(acc[b], std::plus<>());
 +    }
 +};
-+template <bool Five>
++template <bool Five, int Batch>
 +void kvec(Context& ctx, ze_command_list_handle_t list, const uint8_t* data, const float* x, float* y, int rows,
-+          int cols) {
-+    using K = KVec<Five>;
++          int cols, int xs, int ys) {
++    using K = KVec<Five, Batch>;
 +    const int wg = rows % 16 == 0 ? 16 : 1;
 +    if (!list) {
-+        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(rows, wg), K{data, x, y, cols});
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(rows, wg), K{data, x, y, cols, xs, ys});
 +        return;
 +    }
-+    const char* key = Five ? "kvec5" : "kvec4";
-+    auto& entry = ctx.kernel_registry().get_or_load<K>(ctx, key, 4);
++    const char* key = Five ? (Batch == 1 ? "kvec5" : "kvec5_b4") : (Batch == 1 ? "kvec4" : "kvec4_b4");
++    auto& entry = ctx.kernel_registry().get_or_load<K>(ctx, key, Batch == 1 ? 4 : 6);
 +    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(std::string(key) + " spill");
 +    auto k = entry.ze_kernel;
 +    uint32_t idx = 0;
@@ -294,6 +306,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +    set(x);
 +    set(y);
 +    set(cols);
++    if constexpr (Batch > 1) { set(xs); set(ys); }
 +    ze_check(zeKernelSetGroupSize(k, wg, 1, 1), key);
 +    ze_group_count_t grid{uint32_t(rows / wg), 1, 1};
 +    ze_check(zeCommandListAppendLaunchKernel(list, k, &grid, nullptr, 0, nullptr), key);
@@ -306,6 +319,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +    float* y;
 +    int cols;
 +    size_t stride;
++    int xs, ys;
 +    [[sycl::reqd_sub_group_size(16)]]
 +    void operator()(sycl::nd_item<1> item) const {
 +        auto sg = item.get_sub_group();
@@ -317,7 +331,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +        for (int i = lid; i < cols; i += Threads) {
 +            const float w = read_weight<T>(packed,i);
 +            #pragma unroll
-+            for (int b = 0; b < Batch; ++b) sum[b] += w*x[b*cols+i];
++            for (int b = 0; b < Batch; ++b) sum[b] += w*x[b*xs+i];
 +        }
 +        #pragma unroll
 +        for (int b = 0; b < Batch; ++b) {
@@ -331,7 +345,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +                float total = 0;
 +                #pragma unroll
 +                for (int i = 0; i < Threads/16; ++i) total += (*partial)[b*(Threads/16)+i];
-+                y[b*item.get_group_range(0)+row] = total;
++                y[b*ys+row] = total;
 +            }
 +        }
 +    }
@@ -339,7 +353,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +
 +template<GgufType T, int Batch = 1>
 +void append(Context& ctx, ze_command_list_handle_t list, const uint8_t* data, const float* x,
-+            float* y, int rows, int cols, size_t stride) {
++            float* y, int rows, int cols, size_t stride, int xs, int ys) {
 +    constexpr int width = T == GgufType::BF16 ? 1 : (T == GgufType::Q8_0 ? 32 : 256);
 +    if (cols%width || stride != size_t(cols/width)*block_bytes<T>())
 +        throw AurexException("Invalid GGUF block stride");
@@ -347,15 +361,15 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +        // ESIMD block loads require aligned inputs. Non-aligned views still
 +        // use the generic byte decoder below.
 +        if ((reinterpret_cast<uintptr_t>(data) | reinterpret_cast<uintptr_t>(x)) % 16 == 0)
-+            return kvec<T == GgufType::Q5_K>(ctx, list, data, x, y, rows, cols);
++            return kvec<T == GgufType::Q5_K, Batch>(ctx, list, data, x, y, rows, cols, xs, ys);
 +    }
 +    if (!list) {
 +        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(size_t(rows)*Threads, Threads),
-+                                       Gemv<T,Batch>{data,x,y,cols,stride});
++                                       Gemv<T,Batch>{data,x,y,cols,stride,xs,ys});
 +        return;
 +    }
 +    auto key = "gguf_gemv_" + std::to_string(uint32_t(T)) + "_b" + std::to_string(Batch);
-+    auto& entry = ctx.kernel_registry().get_or_load<Gemv<T,Batch>>(ctx, key, 5);
++    auto& entry = ctx.kernel_registry().get_or_load<Gemv<T,Batch>>(ctx, key, Batch == 1 ? 5 : 7);
 +    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " register spill");
 +    auto k = entry.ze_kernel;
 +    uint32_t index = 0;
@@ -363,27 +377,45 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +        ze_check(zeKernelSetArgumentValue(k, index++, sizeof(v), &v), key.c_str());
 +    };
 +    arg(data); arg(x); arg(y); arg(cols); arg(stride);
++    if constexpr (Batch > 1) { arg(xs); arg(ys); }
 +    ze_check(zeKernelSetGroupSize(k, Threads, 1, 1), key.c_str());
 +    ze_group_count_t grid{uint32_t(rows), 1, 1};
 +    ze_check(zeCommandListAppendLaunchKernel(list, k, &grid, nullptr, 0, nullptr), key.c_str());
++}
++void validate_strides(int rows, int cols, int batch, int& xs, int& ys) {
++    if (!xs) xs = cols;
++    if (!ys) ys = rows;
++    if (rows <= 0 || cols <= 0 || batch < 1 || batch > 4 || xs < cols || ys < rows ||
++        int64_t(batch - 1) * xs + cols > INT32_MAX || int64_t(batch - 1) * ys + rows > INT32_MAX)
++        throw AurexException("Invalid GGUF batch strides");
 +}
 +} // namespace
 +
 +void append_gguf_gemv_l0(Context& ctx, ze_command_list_handle_t list, GgufType type,
 +                         const uint8_t* data, const float* x, float* y,
-+                         int rows, int cols, size_t stride, int batch) {
++                         int rows, int cols, size_t stride, int batch, int xs, int ys) {
++    validate_strides(rows, cols, batch, xs, ys);
 +    if (!data || !x || !y || rows <= 0 || cols <= 0 || cols > (1<<24))
 +        throw AurexException("Invalid GGUF projection");
 +    if (type == GgufType::Q6_K && batch == 2)
-+        return append<GgufType::Q6_K,2>(ctx,list,data,x,y,rows,cols,stride);
++        return append<GgufType::Q6_K,2>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++    if (batch == 4) {
++        if (type == GgufType::BF16)
++            return append<GgufType::BF16,4>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        if (xs % 4) throw AurexException("Unaligned K projection input stride");
++        if (type == GgufType::Q4_K)
++            return append<GgufType::Q4_K,4>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        if (type == GgufType::Q5_K)
++            return append<GgufType::Q5_K,4>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++    }
 +    if (batch != 1) throw AurexException("Unsupported GGUF GEMV batch");
 +    switch (type) {
-+        case GgufType::Q4_K: return append<GgufType::Q4_K>(ctx,list,data,x,y,rows,cols,stride);
-+        case GgufType::Q5_K: return append<GgufType::Q5_K>(ctx,list,data,x,y,rows,cols,stride);
-+        case GgufType::Q6_K: return append<GgufType::Q6_K>(ctx,list,data,x,y,rows,cols,stride);
-+        case GgufType::IQ4_XS: return append<GgufType::IQ4_XS>(ctx,list,data,x,y,rows,cols,stride);
-+        case GgufType::BF16: return append<GgufType::BF16>(ctx,list,data,x,y,rows,cols,stride);
-+        case GgufType::Q8_0: return append<GgufType::Q8_0>(ctx,list,data,x,y,rows,cols,stride);
++        case GgufType::Q4_K: return append<GgufType::Q4_K>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        case GgufType::Q5_K: return append<GgufType::Q5_K>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        case GgufType::Q6_K: return append<GgufType::Q6_K>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        case GgufType::IQ4_XS: return append<GgufType::IQ4_XS>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        case GgufType::BF16: return append<GgufType::BF16>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
++        case GgufType::Q8_0: return append<GgufType::Q8_0>(ctx,list,data,x,y,rows,cols,stride,xs,ys);
 +    }
 +    throw AurexException("Unsupported GGUF projection");
 +}
@@ -393,7 +425,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +    const float* scales;
 +    const float* x;
 +    float* y;
-+    int k;
++    int k, xs, ys;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
 +        const int r = it.get_global_linear_id() / Wg, lane = it.get_global_linear_id() % Wg;
 +        float acc[Batch] = {};
@@ -404,7 +436,7 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +#pragma unroll
 +            for (int b = 0; b < Batch; ++b) {
 +                sycl::vec<float, 8> v;
-+                v.load(0, x + b * k + t);
++                v.load(0, x + b * xs + t);
 +                float dot = 0;
 +#pragma unroll
 +                for (int j = 0; j < 8; ++j) dot += float(w[j]) * v[j];
@@ -412,22 +444,27 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +            }
 +        }
 +        auto sg = it.get_sub_group();
++        if constexpr (Wg == 16) {
 +#pragma unroll
-+        for (int b = 0; b < Batch; ++b) {
-+            float value = sycl::reduce_over_group(sg, acc[b], sycl::plus<float>{});
-+            if constexpr (Wg == 16) {
-+                if (sg.leader()) y[r + b * (it.get_global_range(0) / Wg)] = value;
-+            } else {
-+                static_assert(Batch == 1);
-+                auto vals = sycl::ext::oneapi::group_local_memory_for_overwrite<float[Wg / 16]>(it.get_group());
-+                if (sg.leader()) (*vals)[sg.get_group_linear_id()] = value;
-+                it.barrier(sycl::access::fence_space::local_space);
-+                if (!lane) {
-+                    float total = 0;
++            for (int b = 0; b < Batch; ++b) {
++                const float value = sycl::reduce_over_group(sg, acc[b], sycl::plus<float>{});
++                if (sg.leader()) y[r + b * ys] = value;
++            }
++        } else {
++            constexpr int groups = Wg / 16;
++            auto vals = sycl::ext::oneapi::group_local_memory_for_overwrite<float[Batch * groups]>(it.get_group());
 +#pragma unroll
-+                    for (int i = 0; i < Wg / 16; ++i) total += (*vals)[i];
-+                    y[r] = total;
-+                }
++            for (int b = 0; b < Batch; ++b) {
++                const float value = sycl::reduce_over_group(sg, acc[b], sycl::plus<float>{});
++                if (sg.leader()) (*vals)[b * groups + sg.get_group_linear_id()] = value;
++            }
++            it.barrier(sycl::access::fence_space::local_space);
++            if (lane < Batch) {
++                float total = 0;
++#pragma unroll
++                for (int i = 0; i < groups; ++i) total += (*vals)[lane * groups + i];
++                if constexpr (Batch == 1) y[r] = total;
++                else y[r + lane * ys] = total;
 +            }
 +        }
 +    }
@@ -435,16 +472,16 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +
 +template <int Width, int Batch, int Wg = 16>
 +void split(Context& ctx, ze_command_list_handle_t list, const int8_t* data, const float* x, float* y, int rows,
-+           int cols) {
++           int cols, int xs, int ys) {
 +    using K = Split<Width, Batch, Wg>;
 +    auto* scales = reinterpret_cast<const float*>(data + size_t(rows) * cols);
 +    const int wg = Wg == 16 && rows % 4 == 0 ? 64 : Wg;
 +    if (!list) {
-+        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(size_t(rows) * Wg, wg), K{data, scales, x, y, cols});
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(size_t(rows) * Wg, wg), K{data, scales, x, y, cols, xs, ys});
 +        return;
 +    }
 +    auto key = "split_" + std::to_string(Width) + "_" + std::to_string(Batch) + "_" + std::to_string(Wg);
-+    auto& entry = ctx.kernel_registry().get_or_load<K>(ctx, key, 5);
++    auto& entry = ctx.kernel_registry().get_or_load<K>(ctx, key, Batch == 1 ? 5 : 7);
 +    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " spill");
 +    auto k = entry.ze_kernel;
 +    uint32_t idx = 0;
@@ -454,30 +491,36 @@ index 0000000000000000000000000000000000000000..66953c60dc93c46052a60c172cbebb35
 +    set(x);
 +    set(y);
 +    set(cols);
++    if constexpr (Batch > 1) { set(xs); set(ys); }
 +    ze_check(zeKernelSetGroupSize(k, wg, 1, 1), key.c_str());
 +    ze_group_count_t grid{uint32_t(rows * Wg / wg), 1, 1};
 +    ze_check(zeCommandListAppendLaunchKernel(list, k, &grid, nullptr, 0, nullptr), key.c_str());
 +}
 +} // namespace
 +void append_split_gemv_l0(Context& ctx, ze_command_list_handle_t list, const int8_t* data, const float* x, float* y,
-+                          int rows, int cols, int width, int batch) {
++                          int rows, int cols, int width, int batch, int xs, int ys) {
++    validate_strides(rows, cols, batch, xs, ys);
 +    if (!data || !x || !y || rows <= 0 || cols <= 0 || cols % 256 || int64_t(rows) * cols > 2147483647 ||
 +        reinterpret_cast<uintptr_t>(data) % 8 || reinterpret_cast<uintptr_t>(x) % 32)
 +        throw AurexException("Invalid split projection");
-+    if (width == 32 && batch == 1 && cols == 8192) return split<32, 1, 256>(ctx, list, data, x, y, rows, cols);
-+    if (width == 32 && batch == 1) return split<32, 1>(ctx, list, data, x, y, rows, cols);
-+    if (width == 16 && batch == 1) return split<16, 1>(ctx, list, data, x, y, rows, cols);
-+    if (width == 16 && batch == 2) return split<16, 2>(ctx, list, data, x, y, rows, cols);
++    if (xs % 8) throw AurexException("Unaligned split input stride");
++    if (width == 32 && batch == 4 && cols == 8192) return split<32, 4, 256>(ctx, list, data, x, y, rows, cols, xs, ys);
++    if (width == 32 && batch == 4) return split<32, 4>(ctx, list, data, x, y, rows, cols, xs, ys);
++    if (width == 16 && batch == 4) return split<16, 4>(ctx, list, data, x, y, rows, cols, xs, ys);
++    if (width == 32 && batch == 1 && cols == 8192) return split<32, 1, 256>(ctx, list, data, x, y, rows, cols, xs, ys);
++    if (width == 32 && batch == 1) return split<32, 1>(ctx, list, data, x, y, rows, cols, xs, ys);
++    if (width == 16 && batch == 1) return split<16, 1>(ctx, list, data, x, y, rows, cols, xs, ys);
++    if (width == 16 && batch == 2) return split<16, 2>(ctx, list, data, x, y, rows, cols, xs, ys);
 +    throw AurexException("Unsupported split projection");
 +}
 +
 +} // namespace aurex
 diff --git a/src/kernels/gsq_decode.cpp b/src/kernels/gsq_decode.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2da81ddfd
+index 0000000000000000000000000000000000000000..864511684cfd1faa4232e3315490854bb77249d3
 --- /dev/null
 +++ b/src/kernels/gsq_decode.cpp
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,547 @@
 +#include <limits>
 +#include "aurex/ops_gsq.hpp"
 +#include "internal/kernel_registry.hpp"
@@ -485,7 +528,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +
 +namespace aurex::gsq {
 +namespace {
-+using It = sycl::nd_item<1>;
++using It = sycl::nd_item<2>;
 +using namespace sycl;
 +constexpr float eps = 1.e-6f;
 +inline float sigmoid(float v) { return 1.f / (1.f + sycl::exp(-v)); }
@@ -493,8 +536,9 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +
 +template <class Kernel, class... Args>
 +void append(const List& l, const char* key, int groups, int threads, Args... args) {
++    if (l.rows != 1 && l.rows != 4) throw AurexException("GSQ graph expects one or four rows");
 +    if (!l.cmd) {
-+        l.ctx.sycl_queue().parallel_for(nd_range<1>(groups * threads, threads), Kernel{args...});
++        l.ctx.sycl_queue().parallel_for(nd_range<2>({size_t(l.rows), size_t(groups * threads)}, {1, size_t(threads)}), Kernel{args...});
 +        return;
 +    }
 +    auto& entry = l.ctx.kernel_registry().get_or_load<Kernel>(l.ctx, key, sizeof...(args));
@@ -505,7 +549,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    auto set = [&](auto v) { ze_check(zeKernelSetArgumentValue(k, index++, sizeof(v), &v), key); };
 +    (set(args), ...);
 +    ze_check(zeKernelSetGroupSize(k, threads, 1, 1), key);
-+    ze_group_count_t grid{uint32_t(groups), 1, 1};
++    ze_group_count_t grid{uint32_t(groups), uint32_t(l.rows), 1};
 +    ze_check(zeCommandListAppendLaunchKernel(l.cmd, k, &grid, nullptr, 0, nullptr), key);
 +    ze_check(zeCommandListAppendBarrier(l.cmd, nullptr, 0, nullptr), key);
 +}
@@ -534,36 +578,41 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    return sycl::rsqrt(sum(it, squares) / 2048 + eps);
 +}
 +struct Embed {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
++        int i = it.get_global_id(1);
 +        s->wide[i] = in->embedding[i % 2048];
 +    }
 +};
 +struct Norm {
-+    Scratch* s;
++    Scratch* scratch;
 +    const float* gamma;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        const int base = it.get_group_linear_id() * 2048;
++        auto* s = scratch + it.get_group(0);
++        const int base = it.get_group(1) * 2048;
 +        float w = rms(it, s->wide + base);
 +        for (int i = base + it.get_local_linear_id(); i < base + 2048; i += 256)
 +            s->norm[i] = s->wide[i] * (w * gamma[i]);
 +    }
 +};
 +struct Activate {
-+    Scratch* s;
++    Scratch* scratch;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        auto* s = scratch + it.get_group(0);
++        int i = it.get_global_id(1);
 +        s->lo[i] = silu(0.25f * s->lo[i]);
 +        if (i < 4)
 +            s->inject[i] = 2.f * sigmoid(0.25f * s->lo[256 + i]);
 +    }
 +};
 +struct Mix {
-+    Scratch* s;
++    Scratch* scratch;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        auto* s = scratch + it.get_group(0);
++        int i = it.get_global_id(1);
 +        float x = 0;
 +#pragma unroll
 +        for (int j = i; j < 8192; j += 2048)
@@ -572,17 +621,19 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    }
 +};
 +struct Add {
-+    Scratch* s;
++    Scratch* scratch;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        auto* s = scratch + it.get_group(0);
++        int i = it.get_global_id(1);
 +        s->wide[i] += s->inject[i / 2048] * s->result[i % 2048];
 +    }
 +};
 +struct PleGate {
-+    Scratch* s;
++    Scratch* scratch;
 +    const float *kn, *qn, *cn;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int b = it.get_group_linear_id() * 2048;
++        auto* s = scratch + it.get_group(0);
++        int b = it.get_group(1) * 2048;
 +        float k = rms(it, s->keys + b), q = rms(it, s->wide + b);
 +        float score = 0, sq = 0;
 +        for (int i = b + it.get_local_linear_id(); i < b + 2048; i += 256) {
@@ -616,7 +667,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    const float* w;
 +    float* history;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        int i = it.get_global_id(1);
 +        s->wide[i] += s->ple[i] + conv<3>(in->position, i, s->norm[i], w, history);
 +    }
 +};
@@ -626,7 +677,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    const float* w;
 +    History* h;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        int i = it.get_global_id(1);
 +        float v = conv<1>(in->position, i, s->projection[i], w, h->conv);
 +        if (i < 4096)
 +            v *= sycl::rsqrt(sum(it, v * v) + eps);
@@ -638,7 +689,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    const float *a, *dt;
 +    History* h;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int r = it.get_global_linear_id() / 16;
++        int r = it.get_global_id(1) / 16;
 +        int head = r / 128, lane = it.get_local_linear_id() % 16;
 +        auto sg = it.get_sub_group();
 +        const float* q = s->qkv + 128 * (head % 16);
@@ -664,22 +715,25 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    }
 +};
 +struct DeltaNorm {
-+    Scratch* s;
++    Scratch* scratch;
 +    const float* gamma;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int i = it.get_global_linear_id();
++        auto* s = scratch + it.get_group(0);
++        int i = it.get_global_id(1);
 +        float x = s->intermediate[i];
 +        float norm = sycl::rsqrt(sum(it, x * x) / 128 + eps);
 +        s->intermediate[i] = x * (norm * gamma[i % 128]) * sigmoid(s->projection[8192 + i]);
 +    }
 +};
 +struct Prepare {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    const float *qn, *kn;
 +    KV* cache;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        const int head = it.get_group_linear_id(), lane = it.get_local_linear_id(), pos = in->position;
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
++        const int head = it.get_group(1), lane = it.get_local_linear_id(), pos = in->position;
 +        bool query = head < 16;
 +        const float* src = query ? s->projection + head * 512 : s->keys + (head - 16) * 256;
 +        const float* norm = query ? qn : kn;
@@ -713,12 +767,14 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +// Each index key covers four rows. Normalize the pooled key before using the
 +// rotary position of the first row. Only complete pools participate in top-k.
 +struct Index {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    const float *qn, *kn;
 +    KV* cache;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        const int h = it.get_group_linear_id(), i = it.get_local_linear_id(), pos = in->position;
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
++        const int h = it.get_group(1), i = it.get_local_linear_id(), pos = in->position;
 +        const bool key = h == 4;
 +        if (key ? pos % 4 != 3 : pos < DenseRows)
 +            return;
@@ -749,16 +805,18 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    }
 +};
 +struct Rank {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    const KV* cache;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
 +        if (in->position < DenseRows)
 +            return;
 +        const int count = (in->position + 1) / 4;
 +        auto sg = it.get_sub_group();
 +        int lane = sg.get_local_linear_id();
-+        for (int j = it.get_global_linear_id() / 16; j < count; j += 1024) {
++        for (int j = it.get_global_id(1) / 16; j < count; j += 1024) {
 +            const auto& row = cache->index[j];
 +            float acc[4] = {};
 +#pragma unroll
@@ -780,9 +838,11 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +// Non-negative scores sort like unsigned IEEE-754 bits. Find the exact
 +// threshold, then compact in chronological order with earlier ties first.
 +struct Select {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
 +        const int pos = in->position, lane = it.get_local_linear_id();
 +        if (pos < DenseRows)
 +            return;
@@ -823,14 +883,16 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    return s->selected[j / 4] * 4 + j % 4;
 +}
 +struct Score {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    const KV* cache;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int h = it.get_group_linear_id() % 16;
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
++        int h = it.get_group(1) % 16;
 +        auto sg = it.get_sub_group();
 +        int lane = sg.get_local_linear_id();
-+        for (int j = it.get_group_linear_id() / 16 * 8 + sg.get_group_linear_id(); j < used(in->position);
++        for (int j = it.get_group(1) / 16 * 8 + sg.get_group_linear_id(); j < used(in->position);
 +             j += 128) {
 +            const auto& row = cache->rows[row_id(s, in->position, j)];
 +            float dot = 0;
@@ -844,13 +906,15 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    }
 +};
 +struct Partial {
-+    Scratch* s;
-+    const Input* in;
++    Scratch* scratch;
++    const Input* inputs;
 +    const KV* cache;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
++        auto* s = scratch + it.get_group(0);
++        const auto* in = inputs + it.get_group(0);
 +        constexpr int tile = (DenseRows + Parts - 1) / Parts;
 +        auto weights = ext::oneapi::group_local_memory_for_overwrite<float[tile]>(it.get_group());
-+        const int h = it.get_group_linear_id() / Parts, part = it.get_group_linear_id() % Parts;
++        const int h = it.get_group(1) / Parts, part = it.get_group(1) % Parts;
 +        const int lane = it.get_local_linear_id(), end = used(in->position);
 +        const int span = (end + Parts - 1) / Parts, first = part * span;
 +        const int count = sycl::max(0, sycl::min(end - first, span));
@@ -876,9 +940,10 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    }
 +};
 +struct Combine {
-+    Scratch* s;
++    Scratch* scratch;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        int h = it.get_group_linear_id(), lane = it.get_local_linear_id();
++        auto* s = scratch + it.get_group(0);
++        int h = it.get_group(1), lane = it.get_local_linear_id();
 +        auto sg = it.get_sub_group();
 +        int p = sg.get_local_linear_id();
 +        float top = s->maximum[h][p];
@@ -897,7 +962,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    float* maxima;
 +    int* ids;
 +    [[sycl::reqd_sub_group_size(16)]] void operator()(It it) const {
-+        const int g = it.get_group_linear_id();
++        const int g = it.get_group(1);
 +        const int lane = it.get_local_linear_id();
 +        float best = -std::numeric_limits<float>::infinity();
 +        int id = -1;
@@ -964,6 +1029,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +};
 +} // namespace
 +void List::greedy(const float* scores, float* maxima, int* ids) const {
++    if (rows != 1) throw AurexException("Expected one GSQ output row");
 +    append<Argmax<false>>(*this, "gsq_argmax", 256, 256, scores, maxima, ids);
 +    append<Argmax<true>>(*this, "gsq_winner", 1, 256, static_cast<const float*>(maxima), maxima, ids);
 +}
@@ -974,11 +1040,18 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +void List::add() const { append<Add>(*this, "gsq_add", 64, 128, s); }
 +void List::ple(const float* k, const float* q, const float* c, const float* w, float* h) const {
 +    append<PleGate>(*this, "gsq_ple_gate", 4, 256, s, k, q, c);
-+    append<PleAdd>(*this, "gsq_ple_add", 64, 128, s, in, w, h);
++    for (int i = 0; i < rows; ++i) {
++        const List row{ctx, cmd, s + i, in + i};
++        append<PleAdd>(row, "gsq_ple_add", 64, 128, row.s, row.in, w, h);
++    }
 +}
 +void List::delta(const float* w, const float* a, const float* dt, const float* g, History* h) const {
-+    append<Conv>(*this, "gsq_conv", 64, 128, s, in, w, h);
-+    append<Recur>(*this, "gsq_delta", 512, 128, s, a, dt, h);
++    // Convolution history and the DeltaNet matrix advance in causal order.
++    for (int i = 0; i < rows; ++i) {
++        const List row{ctx, cmd, s + i, in + i};
++        append<Conv>(row, "gsq_conv", 64, 128, row.s, row.in, w, h);
++        append<Recur>(row, "gsq_delta", 512, 128, row.s, a, dt, h);
++    }
 +    append<DeltaNorm>(*this, "gsq_delta_norm", 32, 128, s, g);
 +}
 +void List::attention(const float* q, const float* k, const float* iq, const float* ik, KV* kv) const {
@@ -991,6 +1064,7 @@ index 0000000000000000000000000000000000000000..299760c4433f41b403fe3832e2247de2
 +    append<Combine>(*this, "gsq_combine", 16, 256, s);
 +}
 +void List::route(const float* logits, Route* r, int stride, int gate, int shared) const {
++    if (rows != 1) throw AurexException("Expected one GSQ router row");
 +    append<Router>(*this, "gsq_router", 1, 256, s, logits, r, stride, gate, shared);
 +}
 +} // namespace aurex::gsq
@@ -1361,11 +1435,13 @@ index 0000000000000000000000000000000000000000..364145a1842c1f913bd11f4ec72871bb
 +} // namespace aurex
 diff --git a/tests/test_iq_xmx.cpp b/tests/test_iq_xmx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..14a1dec69487084b07120e0e27eaf8429dc1f769
+index 0000000000000000000000000000000000000000..b497c11af0bf5574c16ea464976879079fdcd2f4
 --- /dev/null
 +++ b/tests/test_iq_xmx.cpp
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,243 @@
 +#include "aurex/ops_iq.hpp"
++#include "aurex/ops_gguf.hpp"
++#include "aurex/ops_gsq.hpp"
 +
 +#include <algorithm>
 +#include <bit>
@@ -1466,6 +1542,114 @@ index 0000000000000000000000000000000000000000..14a1dec69487084b07120e0e27eaf842
 +        }
 +    }
 +}
++// Exact binary fractions keep the reference independent of reduction order.
++// Padding separates adjacent vectors as it does in the GSQ graph.
++void check_prompt_projection(Context& ctx, GgufType type, int width, int k) {
++    constexpr int n = 32, batch = 4, ys = n + 7;
++    const int xs = k + 32;
++    const bool bf = type == GgufType::BF16, fifth = type == GgufType::Q5_K;
++    const int block = fifth ? 176 : 144;
++    const int stride = width ? k : bf ? 2 * k : k / 256 * block;
++    const int bytes = n * stride + (width ? n * k / width * 4 : 0);
++    auto data = shared<uint8_t>(ctx, bytes);
++    auto x = shared<float>(ctx, batch * xs);
++    auto y = shared<float>(ctx, batch * ys);
++    auto ref = std::make_unique<float[]>(batch * ys);
++    std::fill_n(y.get(), batch * ys, -123456.f);
++    std::fill_n(ref.get(), batch * ys, -123456.f);
++    std::memset(data.get(), 0, bytes);
++    for (int b = 0; b < batch; ++b)
++        for (int i = 0; i < k; ++i)
++            x[b * xs + i] = ((i * 7 + b * 3) % 13 - 6) / 8.f;
++    for (int r = 0; r < n; ++r) {
++        auto* row = data.get() + r * stride;
++        for (int b = 0; b < batch; ++b) ref[b * ys + r] = 0;
++        for (int i = 0; i < k; ++i) {
++            float w;
++            if (width) {
++                const int j = (r * k + i) / width;
++                const float scale = (1 + j % 5) / 16.f;
++                reinterpret_cast<float*>(data.get() + n * k)[j] = scale;
++                const int v = (r + 3 * i) % 31 - 15;
++                row[i] = uint8_t(v);
++                w = scale * v;
++            } else if (bf) {
++                w = ((r + i) % 17 - 8) / 16.f;
++                const uint16_t bits = std::bit_cast<uint32_t>(w) >> 16;
++                std::memcpy(row + 2 * i, &bits, sizeof(bits));
++            } else {
++                auto* p = row + (i / 256) * block;
++                const int g = i / 32 % 8;
++                p[1] = 0x38; // d = 0.5
++                p[3] = 0x34; // dmin = 0.25
++                p[4 + g % 4] = g % 4 + 1;
++                p[8 + g % 4] = 1;
++                p[12 + g % 4] = 0x10 | (g % 4 + 1);
++                const int code = (i + r * 3 + i / 32) % (fifth ? 32 : 16);
++                p[(fifth ? 48 : 16) + g / 2 * 32 + i % 32] |= (code & 15) << (4 * (g & 1));
++                if (fifth) p[16 + i % 32] |= (code >> 4) << g;
++                w = 0.5f * (g % 4 + 1) * code - 0.25f;
++            }
++            for (int b = 0; b < batch; ++b) ref[b * ys + r] += w * x[b * xs + i];
++        }
++    }
++    ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
++    desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
++    ze_command_list_handle_t list{};
++    ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &list), "GSQ projection list");
++    if (width)
++        append_split_gemv_l0(ctx, list, reinterpret_cast<int8_t*>(data.get()), x.get(), y.get(),
++                             n, k, width, batch, xs, ys);
++    else
++        append_gguf_gemv_l0(ctx, list, type, data.get(), x.get(), y.get(), n, k, stride, batch, xs, ys);
++    ze_check(zeCommandListClose(list), "GSQ projection close");
++    ctx.execute_command_list(list, true);
++    ze_check(zeCommandListDestroy(list), "GSQ projection destroy");
++    for (int i = 0; i < batch * ys; ++i)
++        if (y[i] != ref[i]) throw std::runtime_error("GSQ four-row projection mismatch");
++}
++
++// Zero scores make attention uniform. Each row has a distinct value, so
++// reading a future row, including at the dense/sparse boundary, changes the mean.
++void check_prompt_attention(Context& ctx) {
++    constexpr int batch = 4;
++    auto s = shared<gsq::Scratch>(ctx, batch);
++    auto in = shared<gsq::Input>(ctx, batch);
++    auto kv = shared<gsq::KV>(ctx, 1);
++    auto norm = shared<float>(ctx, 256);
++    std::fill_n(norm.get(), 256, 1.f);
++    std::memset(in.get(), 0, batch * sizeof(gsq::Input));
++    ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
++    desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
++    ze_command_list_handle_t list{};
++    ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &list), "GSQ attention list");
++    gsq::List graph{ctx, list, s.get(), in.get(), batch};
++    graph.attention(norm.get(), norm.get(), norm.get(), norm.get(), kv.get());
++    ze_check(zeCommandListClose(list), "GSQ attention close");
++    for (int start : {0, 2048, gsq::Capacity - batch}) {
++        std::memset(kv.get(), 0, sizeof(gsq::KV));
++        std::memset(s.get(), 0, batch * sizeof(gsq::Scratch));
++        for (int i = 0; i < batch; ++i) {
++            in[i].position = start + i;
++            std::fill_n(s[i].values, 512, 127.f * (i + 1));
++        }
++        ctx.execute_command_list(list, true);
++        for (int i = 0; i < batch; ++i) {
++            const int previous = std::min(start, 2048);
++            // With tied index scores, a new complete pool after 2048 rows
++            // loses to the oldest 512 pools. The output gate is sigmoid(0).
++            const int visible = start && i == batch - 1 ? 0 : i + 1;
++            const float expected = 0.5f * 127.f * (visible * (visible + 1) / 2) / (previous + visible);
++            for (float value : s[i].intermediate)
++                if (!std::isfinite(value) || std::abs(value - expected) > 1.e-5f)
++                    throw std::runtime_error("GSQ prompt attention lost causal order");
++            if (in[i].position >= gsq::DenseRows)
++                for (int j = 0; j < 512; ++j)
++                    if (s[i].selected[j] != j) throw std::runtime_error("GSQ index tie order mismatch");
++        }
++    }
++    ze_check(zeCommandListDestroy(list), "GSQ attention destroy");
++}
 +} // namespace
 +
 +int main() try {
@@ -1483,6 +1667,12 @@ index 0000000000000000000000000000000000000000..14a1dec69487084b07120e0e27eaf842
 +        for (int m : {1, 8, 16}) check<bf16>(ctx, tables.get(), f, m);
 +        check<float>(ctx, tables.get(), f, 1);
 +    }
++    for (auto type : {GgufType::BF16, GgufType::Q4_K, GgufType::Q5_K})
++        check_prompt_projection(ctx, type, 0, 512);
++    check_prompt_projection(ctx, GgufType::Q6_K, 16, 512);
++    check_prompt_projection(ctx, GgufType::Q8_0, 32, 512);
++    check_prompt_projection(ctx, GgufType::Q8_0, 32, 8192);
++    check_prompt_attention(ctx);
 +    bool rejected = false;
 +    try { iq_xmx(ctx, IqProduct{}); } catch (const AurexException&) { rejected = true; }
 +    if (!rejected) throw std::runtime_error("Accepted empty IQ product");
