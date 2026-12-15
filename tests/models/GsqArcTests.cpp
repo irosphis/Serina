@@ -1,4 +1,7 @@
 #include "models/gsq/ArcMoe.hpp"
+#include "models/gsq/ArcLinear.hpp"
+#include <set>
+#include <vector>
 
 #include <aurex/context.hpp>
 #include <algorithm>
@@ -67,6 +70,41 @@ struct Metrics {
     double Relative() const { return std::sqrt(squared / energy); }
 };
 
+void check_projections(aurex::Context& ctx, const Model& model) {
+    ArcLinearWorkspace workspace(ctx);
+    std::set<Encoding> tested;
+    size_t values = 0;
+    double maxError = 0;
+    for (const auto& [name, tensor] : model.Main().Tensors()) {
+        const auto k = tensor.Dims()[0], n = tensor.Rows();
+        if (k < 256 || n == 1 || tensor.Dims()[2] != 1 || tensor.Type() == Encoding::F32 ||
+            name == "token_embd.weight" || name.find("blk.40.") == 0) continue;
+        if (!tested.insert(tensor.Type()).second && name != "output.weight") continue;
+        ArcLinear matrix(workspace, tensor, k, n);
+        std::vector<float> x(k), row(k), y(n);
+        for (size_t i = 0; i < k; ++i) x[i] = (int((i*37+11)%257)-128)/139.f;
+        matrix.Apply(x.data(), y.data());
+        if (name == "output.weight") {
+            std::vector<float> x2(x.rbegin(),x.rend()), y2(n), a(n), b(n);
+            matrix.Apply(x2.data(),y2.data());
+            matrix.ApplyPair(x.data(),x2.data(),a.data(),b.data());
+            check(a == y && b == y2, "Two-position verification must match single projections");
+        }
+        for (size_t r = 0; r < n; ++r) {
+            tensor.Decode(r, row.data(), k);
+            double ref = 0;
+            for (size_t c = 0; c < k; ++c) ref += double(x[c])*row[c];
+            const double diff = std::abs(y[r]-ref);
+            check(diff < 1e-4 + std::abs(ref)*1e-5, "Dense projection mismatch: " + name);
+            maxError = std::max(maxError, diff);
+        }
+        values += n;
+    }
+    check(tested.size() == 6, "Missing dense GSQ format");
+    std::cout << "Dense formats=" << tested.size() << " outputs=" << values
+              << " max_abs=" << maxError << std::endl;
+}
+
 double ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now()-start).count();
 }
@@ -76,12 +114,12 @@ int main(int argc, char** argv) try {
     const bool bench = argc > 3 && std::string(argv[argc-1]) == "--bench";
     if (bench) --argc;
     check(argc == 3 || (argc == 5 && std::string(argv[3]) == "--layer"),
-          "Usage: AilaGsqArcTests MAIN.gguf NGRAM.gguf [--layer 0..39] [--bench]");
-    size_t first = 0, end = Model::Layers;
+          "Usage: AilaGsqArcTests MAIN.gguf NGRAM.gguf [--layer 0..40] [--bench]");
+    size_t first = 0, end = Model::Layers+1;
     if (argc == 5) {
         size_t consumed;
         first = std::stoul(argv[4], &consumed);
-        check(consumed == std::string(argv[4]).size() && first < end, "Layer must be 0..39");
+        check(consumed == std::string(argv[4]).size() && first < end, "Layer must be 0..40");
         end = first + 1;
     }
     Model model(argv[1], argv[2]);
@@ -89,6 +127,7 @@ int main(int argc, char** argv) try {
     const auto& info = context.device_info();
     std::cout << "GPU " << info.name << " device=" << std::hex << info.device_id << std::dec << std::endl;
     check(info.vendor_id == 0x8086 && info.device_id == 0x56a0, "Expected Intel Arc A770");
+    if (end-first == Model::Layers+1) check_projections(context, model);
     ArcMoeWorkspace workspace(context);
     Model::Vector a, b;
     for (size_t i = 0; i < a.size(); ++i) {

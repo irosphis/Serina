@@ -1,10 +1,12 @@
 """Local protocol and switch tests with an isolated mock. No real service, weights or keys."""
 
+import asyncio
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 from aiohttp import web
@@ -113,6 +115,61 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ]:
             r = await self.client.post(api.CHAT, json=dict(MESSAGE, **opts), headers=AUTH)
             self.assertEqual(r.status, 400)
+
+    async def test_native(self):
+        child = Mock()
+        child.stdin.drain = AsyncMock()
+        child.stdout = asyncio.StreamReader()
+        worker = api.gsq_native.Worker(child, api.CONTEXT)
+        server = TestServer(api.gateway(None, b"demo", worker))
+        async with TestClient(server) as client:
+            r = await client.get(api.MODELS, headers=AUTH)
+            self.assertEqual((await r.json())["data"][0]["backend"], "gsq-arc")
+            r = await client.post(api.CHAT, json=MESSAGE)
+            self.assertEqual(r.status, 401)
+            for options in (dict(temperature=-1), dict(top_p=0), dict(tools=[{}]), dict(stream=1),
+                            dict(messages=[dict(role="tool", content="hi")])):
+                r = await client.post(api.CHAT, json=dict(MESSAGE, **options), headers=AUTH)
+                self.assertEqual(r.status, 400)
+            child.stdin.write.assert_not_called()
+            worker.busy = True
+            r = await client.post(api.CHAT, json=MESSAGE, headers=AUTH)
+            self.assertEqual(r.status, 429)
+            worker.busy = False
+            child.stdout.feed_data(b"length\n")
+            r = await client.post(api.CHAT, json=MESSAGE, headers=AUTH)
+            self.assertEqual(r.status, 400)
+            child.stdout.feed_data(b"prompt 10\ntoken 61\ntoken 3c2f7468696e6b3e\n"
+                                   b"token e5\ntoken a5bd\ndone 4 stop\n")
+            r = await client.post(api.CHAT, json=dict(MESSAGE, enable_thinking=True), headers=AUTH)
+            data = await r.json()
+            msg = data["choices"][0]["message"]
+            self.assertEqual((msg["reasoning_content"], msg["content"]), ("a", "好"))
+            self.assertEqual(data["usage"]["total_tokens"], 14)
+            child.stdout.feed_data(b"prompt 12\nprefill\ntoken 3432\ndone 1 length\n")
+            r = await client.post(api.CHAT, json=dict(MESSAGE, stream=True,
+                                  stream_options={"include_usage": True}), headers=AUTH)
+            events = [line[6:] for line in (await r.read()).splitlines() if line.startswith(b"data: ")]
+            self.assertEqual(events[-1], b"[DONE]")
+            self.assertEqual(json.loads(events[-2])["usage"]["completion_tokens"], 1)
+            self.assertEqual(json.loads(events[-3])["choices"][0]["finish_reason"], "length")
+            self.assertEqual(json.loads(events[1])["choices"][0]["delta"]["content"], "42")
+            child.stdout.feed_data(b"token 61\ndone 1 stop\nreset\n")
+            await worker.reset()
+            child.stdin.write.assert_called_with(b"reset\n")
+
+    def test_native_template(self):
+        params = api.normalize(dict(MESSAGE, messages=[
+            {"role": "developer", "content": "system text"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": [{"type": "text", "text": "新问题"}]}]))
+        data = api.gsq_native.encode(params, api.CONTEXT)
+        header, text = data.split(b"\n", 1)
+        self.assertEqual(int(header.split()[0]), len(text))
+        self.assertIn(b"Reasoning effort is set to off.", text)
+        self.assertTrue(text.endswith(b"<|im_start|>assistant\n<think></think>"))
+        self.assertIn(b"<think></think>old reply", text)
+        self.assertIn("新问题".encode(), text)
 
     def test_rollback(self):
         testdir = Path(self.tmp.name)

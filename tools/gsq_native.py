@@ -1,0 +1,222 @@
+"""Serialized Arc decoder behind the authenticated Serina OpenAI gateway."""
+
+import asyncio
+import codecs
+import json
+import os
+from pathlib import Path
+import secrets
+import time
+
+from aiohttp import web
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = ROOT / ".local/native/build/SerinaGsqNative"
+FHS = ROOT / ".local/native-env/bin/serina-arc"
+TOKENIZER = ROOT / "models/weights/tokenizer-compat"
+
+
+def check():
+    for path in [BINARY, FHS]:
+        if not os.access(path, os.X_OK):
+            raise RuntimeError("Run bash serina.sh build first")
+    if not (TOKENIZER / "tokenizer.json").is_file():
+        raise RuntimeError("Qwen4 tokenizer-compat missing")
+
+
+def prompt(params):
+    """Text subset of the pinned Qwen4 chat template, including the effort prefix."""
+    for key in ("tools", "tool_choice", "response_format", "stop", "logit_bias",
+                "frequency_penalty", "presence_penalty"):
+        if params.get(key):
+            raise ValueError(f"Unsupported native option {key}")
+    if params.get("n", 1) != 1 or type(params.get("stream", False)) is not bool:
+        raise ValueError("Expected n=1 and boolean stream")
+    if not isinstance(params.get("stream_options", {}), dict):
+        raise ValueError("Invalid stream_options")
+    effort = params["reasoning_effort"]
+    effort = "off" if effort == "none" else effort
+    parts = [f"<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"]
+    for msg in params["messages"]:
+        role = msg.get("role")
+        if role == "developer":
+            role = "system"
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "".join(item["text"] for item in content)
+        if role not in ("assistant", "system", "user") or not isinstance(content, str) or msg.get("tool_calls"):
+            raise ValueError("Native backend expects system, user or assistant text")
+        if "<|im_start|>" in content or "<|im_end|>" in content:
+            raise ValueError("Reserved chat delimiters in message")
+        if role == "assistant":
+            content = "<think></think>" + content.strip()
+        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    parts.append("<|im_start|>assistant\n<think>")
+    if effort == "off":
+        parts.append("</think>")
+    encoded = "".join(parts).encode()
+    if len(encoded) > 16 * 1024**2:
+        raise ValueError("Prompt too large")
+    return encoded
+
+
+def encode(params, context):
+    text = prompt(params)
+    temperature = params.get("temperature", 0)
+    top_p = params.get("top_p", 1)
+    seed = params.get("seed", secrets.randbits(32))
+    if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
+        raise ValueError("Invalid temperature")
+    if type(top_p) not in (float, int) or not 0 < top_p <= 1:
+        raise ValueError("Invalid top_p")
+    if type(seed) is not int or not -(2**31) <= seed < 2**32:
+        raise ValueError("Expected a 32-bit seed")
+    limit = params.get("max_tokens", context)
+    budget = params.get("reasoning_budget", 0)
+    return f"{len(text)} {limit} {temperature} {top_p} {seed % 2**32} {budget}\n".encode() + text
+
+
+class Worker:
+    def __init__(self, process, context):
+        self.child = process
+        self.context = context
+        self.busy = False
+
+    @classmethod
+    async def start(cls, context):
+        check()
+        files = [ROOT / "models/gsq325" / row.split()[2]
+                 for row in (ROOT / "tools/gsq.lock").read_text().splitlines()]
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "XDG_RUNTIME_DIR", "TMPDIR")
+               if k in os.environ}
+        env.update(SERINA_ROOT=str(ROOT), ONEAPI_DEVICE_SELECTOR="level_zero:0")
+        child = await asyncio.create_subprocess_exec(
+            FHS, "-ec", 'exec /serina/native/build/SerinaGsqNative "$@"', "serina",
+            *files, TOKENIZER.parent, "--context", str(context), "--worker",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env,
+        )
+        obj = cls(child, context)
+        try:
+            if await obj.read() != f"ready {context}":
+                raise RuntimeError("Unexpected native context")
+        except BaseException:
+            await obj.close()
+            raise
+        return obj
+
+    async def read(self):
+        raw = await asyncio.wait_for(self.child.stdout.readline(), 120)
+        if not raw:
+            raise ConnectionError("Native decoder stopped")
+        return raw.decode("ascii").removesuffix("\n")
+
+    async def close(self):
+        self.child.stdin.close()
+        try:
+            await asyncio.wait_for(self.child.wait(), 5)
+        except TimeoutError:
+            self.child.kill()
+            await self.child.wait()
+
+    async def reset(self):
+        # A disconnected client may leave unread token frames in the pipe.
+        # Drain through the explicit acknowledgement before admitting another request.
+        self.child.stdin.write(b"reset\n")
+        await self.child.stdin.drain()
+        while await self.read() != "reset":
+            pass
+
+    async def chat(self, request, params):
+        if self.busy:
+            return web.json_response({"error": {"code": "busy", "message": "Decoder busy"}}, status=429)
+        payload = encode(params, self.context)
+        self.busy = True
+        complete = False
+        try:
+            self.child.stdin.write(payload)
+            await self.child.stdin.drain()
+            header = await self.read()
+            if header == "length":
+                complete = True
+                raise ValueError("Prompt exceeds native context")
+            if not header.startswith("prompt "):
+                raise ConnectionError("Native protocol error")
+            result = await self.respond(request, params, int(header.split()[1]))
+            complete = True
+            return result
+        finally:
+            try:
+                if not complete:
+                    await asyncio.wait_for(self.reset(), 10)
+            except BaseException:
+                self.child.stdin.close()
+                raise
+            finally:
+                self.busy = False
+
+    async def respond(self, request, params, n_prompt):
+        stream = params.get("stream", False)
+        base = dict(id="chatcmpl-" + secrets.token_hex(12), created=int(time.time()), model="serina",
+                    object="chat.completion.chunk" if stream else "chat.completion")
+        msg = {"role": "assistant", "content": ""}
+        reasoning = params["reasoning_effort"] != "none"
+        codec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        parts = {"content": [], "reasoning_content": []}
+
+        async def chunk(delta, reason=None):
+            choice = dict(index=0, delta=delta, finish_reason=reason)
+            await write(dict(base, choices=[choice]))
+
+        async def write(data):
+            await response.write(b"data: " + json.dumps(data).encode() + b"\n\n")
+
+        async def append(text):
+            if text:
+                key = "reasoning_content" if reasoning else "content"
+                if stream:
+                    await chunk({key: text})
+                else:
+                    parts[key].append(text)
+
+        if stream:
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await response.prepare(request)
+            await chunk({"role": "assistant"})
+
+        count = 0
+        while True:
+            line = await self.read()
+            if line == "prefill":
+                # A long prompt can take longer than the per-frame watchdog.
+                if stream:
+                    await response.write(b": prefill\n\n")
+                continue
+            if line.startswith("done "):
+                _, n, reason = line.split()
+                if int(n) != count or reason not in ("stop", "length"):
+                    raise ConnectionError("Native completion count mismatch")
+                break
+            if not line.startswith("token "):
+                raise ConnectionError("Native token frame missing")
+            count += 1
+            piece = bytes.fromhex(line[6:])
+            if reasoning and piece == b"</think>":
+                await append(codec.decode(b"", final=True))
+                codec.reset()
+                reasoning = False
+            else:
+                await append(codec.decode(piece))
+        await append(codec.decode(b"", final=True))
+        usage = dict(prompt_tokens=n_prompt, completion_tokens=count, total_tokens=n_prompt+count)
+        if stream:
+            await chunk({}, reason)
+            if params.get("stream_options", {}).get("include_usage"):
+                await write(dict(base, choices=[], usage=usage))
+            await response.write(b"data: [DONE]\n\n")
+            await response.write_eof()
+            return response
+        msg["content"] = "".join(parts["content"])
+        if parts["reasoning_content"]:
+            msg["reasoning_content"] = "".join(parts["reasoning_content"])
+        choice = dict(index=0, message=msg, finish_reason=reason)
+        return web.json_response(dict(base, choices=[choice], usage=usage))

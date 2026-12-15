@@ -1,0 +1,252 @@
+#include "models/gsq/ArcDecoder.hpp"
+#include "utils/Tokenizer.hpp"
+#include <aurex/context.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <random>
+#include <sstream>
+#ifdef __linux__
+#include <poll.h>
+#endif
+#include <string_view>
+
+namespace {
+using namespace aila::gsq;
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point start) { return std::chrono::duration<double>(Clock::now()-start).count(); }
+
+size_t number(std::string_view s) {
+    size_t value = 0;
+    auto end = s.data() + s.size();
+    auto result = std::from_chars(s.data(),end,value);
+    if (result.ec != std::errc{} || result.ptr != end || !value) throw std::invalid_argument("Expected positive integer");
+    return value;
+}
+
+std::vector<int> chat(const Tokenizer& t, const std::string& message, bool thinking) {
+    const std::string effort = thinking ? "high" : "off";
+    return t.encode("<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n"
+                    "<|im_start|>user\n" + message + "<|im_end|>\n<|im_start|>assistant\n<think>" +
+                    (thinking ? "" : "</think>"));
+}
+
+struct Sampling {
+    double temperature = 0, topP = 1;
+    size_t budget = 0;
+    std::mt19937 generator;
+    std::vector<std::pair<double,int>> weights;
+
+    int Pick(const ArcDecoder::Logits& logits) {
+        const auto best = std::max_element(logits.begin(),logits.end());
+        if (!temperature) return int(best-logits.begin());
+        weights.clear();
+        weights.reserve(logits.size());
+        double sum = 0;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            double weight = std::exp((double(logits[i])-*best)/temperature);
+            weights.emplace_back(weight,int(i));
+            sum += weight;
+        }
+        size_t count = weights.size();
+        if (topP < 1) {
+            std::sort(weights.rbegin(),weights.rend());
+            const double target = topP*sum;
+            sum = 0;
+            count = 0;
+            do { sum += weights[count++].first; } while (sum < target && count < weights.size());
+        }
+        double sample = std::generate_canonical<double,53>(generator)*sum;
+        for (size_t i = 0; i < count; ++i) if ((sample -= weights[i].first) < 0) return weights[i].second;
+        return weights.front().second;
+    }
+};
+
+bool cancelled() {
+#ifdef __linux__
+    // The gateway serializes requests. Any pending input during generation
+    // is a reset frame, including when the peer has closed its pipe.
+    pollfd fd{0,POLLIN,0};
+    return poll(&fd,1,0) > 0;
+#else
+    return false;
+#endif
+}
+
+void frame(const std::string& piece) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::cout << "token ";
+    for (unsigned char c : piece) std::cout << hex[c>>4] << hex[c&15];
+    std::cout << std::endl;
+}
+
+std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std::vector<int>& ids,
+                     size_t limit, bool verify = false, std::vector<int>* trace = nullptr,
+                     Sampling* sampling = nullptr) {
+    if (ids.empty() || ids.size() >= decoder.Capacity()) throw std::runtime_error("Invalid GSQ prompt length");
+    limit = std::min(limit,decoder.Capacity()-ids.size());
+    decoder.Reset();
+    auto before = decoder.CacheStats();
+    ArcDecoder::Logits logits;
+    auto start = Clock::now();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (sampling && cancelled()) return {};
+        decoder.Step(ids[i], i+1 == ids.size() ? &logits : nullptr);
+        if (sampling && (i+1)%64 == 0) std::cout << "prefill" << std::endl;
+    }
+    const auto promptTime = seconds(start);
+    start = Clock::now();
+    size_t generated = 0;
+    std::string response;
+    size_t proposals = 0, accepted = 0;
+    auto emit = [&](int id) {
+        auto piece = tokenizer.decode(id);
+        if (sampling) frame(piece);
+        else {
+            std::cout << piece << std::flush;
+            response += piece;
+        }
+        if (trace) trace->push_back(id);
+        ++generated;
+    };
+    while (generated < limit) {
+        if (sampling && cancelled()) return {};
+        int next = sampling ? sampling->Pick(logits) : int(std::max_element(logits.begin(),logits.end())-logits.begin());
+        if (sampling && sampling->budget) {
+            const int end = tokenizer.special_token_id("</think>");
+            if (generated >= sampling->budget) next = end;
+            if (next == end) sampling->budget = 0;
+        }
+        if (tokenizer.is_eos(next)) break;
+        emit(next);
+        if (generated == limit) break;
+        if (verify && generated+1 < limit) {
+            ++proposals;
+            const int bonus = decoder.VerifyGreedy(next,logits);
+            if (bonus >= 0) {
+                ++accepted;
+                emit(bonus);
+            }
+        } else decoder.Step(next,&logits);
+    }
+    if (sampling) std::cout << "done " << generated << " " << (generated == limit ? "length" : "stop");
+    std::cout << std::endl;
+    const double decodeTime = seconds(start);
+    const auto after = decoder.CacheStats();
+    const auto misses = after.misses-before.misses;
+    const auto hits = after.hits-before.hits;
+    std::cerr << "prompt=" << ids.size() << " ttft_s=" << promptTime << " output=" << generated
+              << " decode_tps=" << (generated == 0 ? 0 : (generated - size_t(generated == limit))/decodeTime)
+              << " accepted=" << accepted << "/" << proposals
+              << " expert_hit_pct=" << 100.0*hits/(hits+misses)
+              << " uploaded_MiB=" << (after.uploadedBytes-before.uploadedBytes)/1048576.
+              << " kv_MiB=" << decoder.KvBytes()/1048576. << '\n';
+    return response;
+}
+
+// Private stdin protocol: one ASCII header, followed by exactly N UTF-8 bytes.
+// Token frames carry hex so newlines and partial UTF-8 survive pipe transport.
+void worker(ArcDecoder& decoder, const Tokenizer& tokenizer) {
+    std::setvbuf(stdin,nullptr,_IONBF,0);
+    std::cout << "ready " << decoder.Capacity() << std::endl;
+    std::string header;
+    while (std::getline(std::cin,header)) {
+        if (header == "reset") {
+            decoder.Reset();
+            std::cout << "reset" << std::endl;
+            continue;
+        }
+        std::istringstream in(header);
+        size_t bytes, limit;
+        uint32_t seed;
+        Sampling s;
+        if (!(in >> bytes >> limit >> s.temperature >> s.topP >> seed >> s.budget)
+            || !bytes || bytes > 16*1024*1024 || !limit || limit > decoder.Capacity()
+            || !(s.temperature >= 0 && s.temperature <= 2 && s.topP > 0 && s.topP <= 1))
+            throw std::runtime_error("Malformed native request");
+        s.generator.seed(seed);
+        std::string prompt(bytes,'\0');
+        if (!std::cin.read(prompt.data(),bytes)) break;
+        auto ids = tokenizer.encode(prompt);
+        if (ids.empty() || ids.size() >= decoder.Capacity()) {
+            std::cout << "length" << std::endl;
+            continue;
+        }
+        std::cout << "prompt " << ids.size() << std::endl;
+        generate(decoder,tokenizer,ids,limit,false,nullptr,&s);
+        decoder.Reset();
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    if (argc < 4) throw std::invalid_argument("Usage: SerinaGsqNative MAIN.gguf NGRAM.gguf TOKENIZER [options]");
+    ArcDecoder::Options opts;
+    size_t maxTokens = SparseAttention::MaxContext;
+    bool thinking = true, selfTest = false, serve = false;
+    std::string prompt;
+    for (int i = 4; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--no-think") thinking = false;
+        else if (arg == "--worker") serve = true;
+        else if (arg == "--verify-mtp") opts.mtp = true;
+        else if (arg == "--self-test") selfTest = true;
+        else if (arg == "--context" && i+1 < argc) opts.context = number(argv[++i]);
+        else if (arg == "--slots" && i+1 < argc) opts.slots = number(argv[++i]);
+        else if (arg == "--max-tokens" && i+1 < argc) maxTokens = number(argv[++i]);
+        else if (arg == "--prompt" && i+1 < argc) prompt = argv[++i];
+        else throw std::invalid_argument("Unknown or incomplete GSQ argument " + std::string(arg));
+    }
+    if (serve && (selfTest || opts.mtp || !prompt.empty())) throw std::invalid_argument("Worker mode is exclusive");
+    if (!serve && !selfTest && prompt.empty()) throw std::invalid_argument("Pass --prompt TEXT or --self-test");
+    if (opts.context > SparseAttention::MaxContext || opts.slots < 8 || opts.slots > 256)
+        throw std::invalid_argument("Expected context <= 1048576 and 8..256 slots");
+    Qwen4Exp model(argv[1],argv[2]);
+    Tokenizer tokenizer;
+    if (!tokenizer.load(argv[3]) || tokenizer.im_end_id() != int(model.Main().Number("tokenizer.ggml.eos_token_id")) ||
+        tokenizer.im_start_id() != 248045 || tokenizer.special_token_id("</think>") < 0 ||
+        tokenizer.special_token_id("<|endoftext|>") != 248044)
+        throw std::runtime_error("Qwen4 tokenizer required");
+    aurex::Context ctx;
+    if (ctx.device_info().device_id != 0x56a0) throw std::runtime_error("Expected Arc A770");
+    std::vector<int> expected;
+    if (opts.mtp) {
+        if (selfTest || maxTokens > 1024) throw std::invalid_argument("MTP check needs --prompt and --max-tokens 1..1024");
+        auto base = opts;
+        base.mtp = false;
+        ArcDecoder plain(ctx,model,base);
+        ArcDecoder::Logits warm;
+        plain.Step(tokenizer.im_start_id(), &warm);
+        generate(plain,tokenizer,chat(tokenizer,prompt,thinking),maxTokens,false,&expected);
+    }
+    const auto started = Clock::now();
+    ArcDecoder decoder(ctx,model,opts);
+    std::cerr << "Arc GSQ loaded_s=" << seconds(started) << " slots=" << opts.slots
+              << " context=" << opts.context << '\n';
+    ArcDecoder::Logits warm;
+    decoder.Step(tokenizer.im_start_id(), &warm);
+    std::cerr << "Warmup complete\n";
+    if (serve) worker(decoder,tokenizer);
+    else if (selfTest) {
+        const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);
+        const auto city = generate(decoder,tokenizer,chat(tokenizer,"法国的首都是哪里？只回答城市名。",false),16);
+        if (sum.find("42") == std::string::npos || city.find("巴黎") == std::string::npos)
+            throw std::runtime_error("Generation sanity check failed");
+        ctx.dump_kernel_diagnostics();
+    } else if (opts.mtp) {
+        std::vector<int> actual;
+        generate(decoder,tokenizer,chat(tokenizer,prompt,thinking),maxTokens,true,&actual);
+        if (actual != expected || actual.empty()) throw std::runtime_error("MTP token mismatch");
+        std::cerr << "Verified " << actual.size() << " greedy token IDs\n";
+    } else {
+        generate(decoder,tokenizer,chat(tokenizer,prompt,thinking),maxTokens);
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "GSQ decode: " << e.what() << '\n';
+    return 1;
+}

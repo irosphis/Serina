@@ -1,8 +1,15 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..561c0d0d9b6822722270319f7686ac298118c797 100644
+index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..11b12ba3f2175d435fdeb8ac1e291857c7862d34 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -85,6 +85,7 @@ add_library(aurex STATIC
+@@ -79,12 +79,14 @@ add_library(aurex STATIC
+     src/kernels/gemm_ext_bf16.cpp
+     src/kernels/gemm_int8.cpp
+     src/kernels/domain1_ops.cpp
++    src/kernels/gguf_gemv.cpp
+     src/kernels/domain1_bf16_ops.cpp
+     src/kernels/eltwise_ext_ops.cpp
+     src/kernels/norm_tensor_ops.cpp
      src/kernels/conv_pool_ops.cpp
      src/kernels/ops_fp16.cpp
      src/kernels/moe_quant_ops.cpp
@@ -10,7 +17,7 @@ index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..561c0d0d9b6822722270319f7686ac29
      src/kernels/sdpa_bf16.cpp
      src/kernels/quant_int4_nf4.cpp
      src/kernels/quant_nf4_gemm.cpp
-@@ -208,6 +209,10 @@ if(AUREX_BUILD_TESTS)
+@@ -208,6 +210,10 @@ if(AUREX_BUILD_TESTS)
      target_link_libraries(test_fp16 PRIVATE Aurex::aurex)
      add_test(NAME aurex_fp16_tests COMMAND test_fp16)
  
@@ -21,9 +28,30 @@ index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..561c0d0d9b6822722270319f7686ac29
      add_executable(test_moe_quant tests/test_moe_quant.cpp)
      target_link_libraries(test_moe_quant PRIVATE Aurex::aurex)
      add_test(NAME moe_quant_tests COMMAND test_moe_quant)
+diff --git a/include/aurex/ops_gguf.hpp b/include/aurex/ops_gguf.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a05142c58d1a7153d526d211a30d9e5b0b6e45b7
+--- /dev/null
++++ b/include/aurex/ops_gguf.hpp
+@@ -0,0 +1,15 @@
++#pragma once
++
++#include "aurex/context.hpp"
++
++namespace aurex {
++
++// GGML ids of the non-expert projections in Qwen4 GGUF files.
++enum class GgufType : uint32_t { Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, IQ4_XS=23, BF16=30 };
++
++// Contiguous [rows,cols] packed weight, input [cols], output [rows].
++// Batch 2 reuses Q6_K weights for a pair of input vectors. Stride is in bytes. A null list submits on the context's in-order queue.
++void append_gguf_gemv_l0(Context& ctx, ze_command_list_handle_t list, GgufType type,
++                         const uint8_t* packed, const float* x, float* y,
++                         int rows, int cols, size_t stride, int batch = 1);
++} // namespace aurex
 diff --git a/include/aurex/ops_iq.hpp b/include/aurex/ops_iq.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..cc5d7d70586eca647b6dd23a0be33ef796732a6d
+index 0000000000000000000000000000000000000000..6bf36c291a91cb6198438d411545be3f85bd7dcf
 --- /dev/null
 +++ b/include/aurex/ops_iq.hpp
 @@ -0,0 +1,47 @@
@@ -41,7 +69,7 @@ index 0000000000000000000000000000000000000000..cc5d7d70586eca647b6dd23a0be33ef7
 +    uint8_t signs[128];
 +};
 +
-+enum class IqType : uint32_t { Q8_0=8, IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, IQ1_M=29 };
++enum class IqType : uint32_t { Q8_0=8, Q4_K=12, IQ2_XXS=16, IQ2_XS=17, IQ3_XXS=18, IQ3_S=21, IQ2_S=22, IQ1_M=29 };
 +
 +// C[g,M,N] = X[g,M,K] * W[g,N,K]^T. A zero input stride broadcasts X.
 +// offsets[g] is a device-side byte offset in the packed arena. The caller
@@ -74,12 +102,152 @@ index 0000000000000000000000000000000000000000..cc5d7d70586eca647b6dd23a0be33ef7
 +                               const TensorView& A, const TensorView& x, const TensorView& y);
 +} // namespace detail
 +} // namespace aurex
+diff --git a/src/kernels/gguf_gemv.cpp b/src/kernels/gguf_gemv.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..eea67e7152fb339598bfefb29825f68d99df4576
+--- /dev/null
++++ b/src/kernels/gguf_gemv.cpp
+@@ -0,0 +1,134 @@
++// On-disk formats from GGML b13304. See third_party/ggml/LICENSE.
++#include "aurex/ops_gguf.hpp"
++#include "internal/kernel_registry.hpp"
++#include <sycl/ext/oneapi/group_local_memory.hpp>
++
++namespace aurex {
++namespace {
++template<GgufType T> constexpr int block_bytes() {
++    if constexpr (T == GgufType::Q4_K) return 144;
++    if constexpr (T == GgufType::Q5_K) return 176;
++    if constexpr (T == GgufType::Q6_K) return 210;
++    if constexpr (T == GgufType::IQ4_XS) return 136;
++    if constexpr (T == GgufType::Q8_0) return 34;
++    return 2;
++}
++
++inline unsigned bits16(const uint8_t* p) { return p[0] | (unsigned(p[1])<<8); }
++inline float half_value(const uint8_t* p) { return float(sycl::bit_cast<sycl::half>(uint16_t(bits16(p)))); }
++
++template<GgufType T>
++inline float read_weight(const uint8_t* row, int index) {
++    if constexpr (T == GgufType::BF16) {
++        return sycl::bit_cast<float>(uint32_t(bits16(row + 2*index)) << 16);
++    } else if constexpr (T == GgufType::Q8_0) {
++        const auto* p = row + (index/32)*34;
++        return half_value(p) * int8_t(p[2+index%32]);
++    } else {
++        const auto* p = row + (index/256)*block_bytes<T>();
++        const int i = index%256, group = i/32;
++        if constexpr (T == GgufType::Q6_K) {
++            const int lo = (p[(i/128)*64 + i%64] >> ((group&2)*2)) & 15;
++            const int hi = (p[128+(i/128)*32 + i%32] >> ((group&3)*2)) & 3;
++            return half_value(p+208) * int8_t(p[192+i/16]) * ((lo | (hi<<4))-32);
++        } else if constexpr (T == GgufType::IQ4_XS) {
++            constexpr int8_t codebook[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
++            const int lo = (p[4+group/2] >> (4*(group&1))) & 15;
++            const int hi = (bits16(p+2) >> (2*group)) & 3;
++            const int code = (p[8+group*16+i%16] >> (4*((i/16)&1))) & 15;
++            return half_value(p) * ((lo | (hi<<4))-32) * codebook[code];
++        } else {
++            constexpr bool fifth = T == GgufType::Q5_K;
++            const auto* s = p + 4;
++            const int mult = group < 4 ? s[group]&63 : (s[group+4]&15) | ((s[group-4]>>6)<<4);
++            const int bias = group < 4 ? s[group+4]&63 : (s[group+4]>>4) | ((s[group]>>6)<<4);
++            const int lo = (p[(fifth ? 48 : 16) + (group/2)*32 + i%32] >> (4*(group&1))) & 15;
++            const int hi = fifth ? (p[16+i%32] >> group)&1 : 0;
++            return half_value(p) * mult * (lo + hi*16) - half_value(p+2) * bias;
++        }
++    }
++}
++
++constexpr int Threads = 128;
++template<GgufType T, int Batch> struct Gemv {
++    const uint8_t* weights;
++    const float* x;
++    float* y;
++    int cols;
++    size_t stride;
++    [[sycl::reqd_sub_group_size(16)]]
++    void operator()(sycl::nd_item<1> item) const {
++        auto sg = item.get_sub_group();
++        const auto row = item.get_group_linear_id();
++        const auto* packed = weights + row*stride;
++        auto partial = sycl::ext::oneapi::group_local_memory_for_overwrite<float[Batch*Threads/16]>(item.get_group());
++        const int lid = int(item.get_local_linear_id());
++        float sum[Batch] = {};
++        for (int i = lid; i < cols; i += Threads) {
++            const float w = read_weight<T>(packed,i);
++            #pragma unroll
++            for (int b = 0; b < Batch; ++b) sum[b] += w*x[b*cols+i];
++        }
++        #pragma unroll
++        for (int b = 0; b < Batch; ++b) {
++            const float sub = sycl::reduce_over_group(sg, sum[b], sycl::plus<float>{});
++            if (sg.leader()) (*partial)[b*(Threads/16)+sg.get_group_linear_id()] = sub;
++        }
++        sycl::group_barrier(item.get_group());
++        if (lid == 0) {
++            #pragma unroll
++            for (int b = 0; b < Batch; ++b) {
++                float total = 0;
++                #pragma unroll
++                for (int i = 0; i < Threads/16; ++i) total += (*partial)[b*(Threads/16)+i];
++                y[b*item.get_group_range(0)+row] = total;
++            }
++        }
++    }
++};
++
++template<GgufType T, int Batch = 1>
++void append(Context& ctx, ze_command_list_handle_t list, const uint8_t* data, const float* x,
++            float* y, int rows, int cols, size_t stride) {
++    constexpr int width = T == GgufType::BF16 ? 1 : (T == GgufType::Q8_0 ? 32 : 256);
++    if (cols%width || stride != size_t(cols/width)*block_bytes<T>())
++        throw AurexException("Invalid GGUF block stride");
++    if (!list) {
++        ctx.sycl_queue().parallel_for(sycl::nd_range<1>(size_t(rows)*Threads, Threads),
++                                       Gemv<T,Batch>{data,x,y,cols,stride});
++        return;
++    }
++    auto key = "gguf_gemv_" + std::to_string(uint32_t(T)) + "_b" + std::to_string(Batch);
++    auto& entry = ctx.kernel_registry().get_or_load<Gemv<T,Batch>>(ctx, key, 5);
++    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " register spill");
++    auto k = entry.ze_kernel;
++    uint32_t index = 0;
++    auto arg = [&](const auto& v) {
++        ze_check(zeKernelSetArgumentValue(k, index++, sizeof(v), &v), key.c_str());
++    };
++    arg(data); arg(x); arg(y); arg(cols); arg(stride);
++    ze_check(zeKernelSetGroupSize(k, Threads, 1, 1), key.c_str());
++    ze_group_count_t grid{uint32_t(rows), 1, 1};
++    ze_check(zeCommandListAppendLaunchKernel(list, k, &grid, nullptr, 0, nullptr), key.c_str());
++}
++} // namespace
++
++void append_gguf_gemv_l0(Context& ctx, ze_command_list_handle_t list, GgufType type,
++                         const uint8_t* data, const float* x, float* y,
++                         int rows, int cols, size_t stride, int batch) {
++    if (!data || !x || !y || rows <= 0 || cols <= 0 || cols > (1<<24))
++        throw AurexException("Invalid GGUF projection");
++    if (type == GgufType::Q6_K && batch == 2)
++        return append<GgufType::Q6_K,2>(ctx,list,data,x,y,rows,cols,stride);
++    if (batch != 1) throw AurexException("Unsupported GGUF GEMV batch");
++    switch (type) {
++        case GgufType::Q4_K: return append<GgufType::Q4_K>(ctx,list,data,x,y,rows,cols,stride);
++        case GgufType::Q5_K: return append<GgufType::Q5_K>(ctx,list,data,x,y,rows,cols,stride);
++        case GgufType::Q6_K: return append<GgufType::Q6_K>(ctx,list,data,x,y,rows,cols,stride);
++        case GgufType::IQ4_XS: return append<GgufType::IQ4_XS>(ctx,list,data,x,y,rows,cols,stride);
++        case GgufType::BF16: return append<GgufType::BF16>(ctx,list,data,x,y,rows,cols,stride);
++        case GgufType::Q8_0: return append<GgufType::Q8_0>(ctx,list,data,x,y,rows,cols,stride);
++    }
++    throw AurexException("Unsupported GGUF projection");
++}
++} // namespace aurex
 diff --git a/src/kernels/iq_xmx.cpp b/src/kernels/iq_xmx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2f8d78150
+index 0000000000000000000000000000000000000000..c63f196cd753cc88898b2ef1babdcb96be314180
 --- /dev/null
 +++ b/src/kernels/iq_xmx.cpp
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,286 @@
 +#include "aurex/ops_iq.hpp"
 +#include "internal/kernel_registry.hpp"
 +
@@ -94,6 +262,7 @@ index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2
 +
 +template<IqType T> constexpr int block_size() {
 +    if constexpr (T == IqType::Q8_0) return 34;
++    if constexpr (T == IqType::Q4_K) return 144;
 +    if constexpr (T == IqType::IQ1_M) return 56;
 +    if constexpr (T == IqType::IQ2_XXS) return 66;
 +    if constexpr (T == IqType::IQ2_XS) return 74;
@@ -115,6 +284,7 @@ index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2
 +
 +    template<IqType T> bf16 get(int j) const {
 +        int v = int8_t(grid >> (j*8));
++        if constexpr (T == IqType::Q4_K) return bf16(scale * v + delta);
 +        if constexpr (T == IqType::IQ1_M) return bf16(scale * (v + delta));
 +        return bf16(scale * ((signs >> j) & 1 ? -v : v));
 +    }
@@ -129,6 +299,15 @@ index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2
 +        return {u32(v) | (uint64_t(u32(v+4)) << 32), 0, fp16(u16(p)), 0};
 +    }
 +    const int b = g / 4, lane = g % 4;
++    if constexpr (T == IqType::Q4_K) {
++        const auto* s = p + 4;
++        const int mult = b < 4 ? s[b]&63 : (s[b+4]&15) | ((s[b-4]>>6)<<4);
++        const int bias = b < 4 ? s[b+4]&63 : (s[b+4]>>4) | ((s[b]>>6)<<4);
++        const auto* v = p + 16 + (b/2)*32 + lane*8;
++        const uint64_t both = u32(v) | (uint64_t(u32(v+4))<<32);
++        const auto grid = (both >> (4*(b&1))) & 0x0f0f0f0f0f0f0f0fULL;
++        return {grid, 0, fp16(u16(p))*mult, -fp16(u16(p+2))*bias};
++    }
 +    if constexpr (T == IqType::IQ1_M) {
 +        const uint16_t d = (p[49] >> 4) | (p[51] & 240) | ((p[53] & 240) << 4) | ((p[55] & 240) << 8);
 +        const int scale = (u16(p+48+2*(g/8)) >> (3*((g/2)%4))) & 7;
@@ -239,8 +418,8 @@ index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2
 +        return;
 +    }
 +    const auto key = "iq_xmx_" + std::to_string(uint32_t(T)) + "_m" + std::to_string(Rows);
-+    // Q8_0 has no codebook access. The device compiler elides the unused pointer.
-+    constexpr bool usesTable = T != IqType::Q8_0;
++    // Q8_0 and Q4_K have no codebook access. The device compiler elides the unused pointer.
++    constexpr bool usesTable = T != IqType::Q8_0 && T != IqType::Q4_K;
 +    auto& entry = ctx.kernel_registry().get_or_load<Kernel>(ctx, key, usesTable ? 9 : 8);
 +    if (entry.spill_mem_size || entry.private_mem_size) throw AurexException(key + " register spill");
 +    auto kernel = entry.ze_kernel;
@@ -260,6 +439,7 @@ index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2
 +template<int Rows>
 +void dispatch(Context& ctx, ze_command_list_handle_t list, const IqProduct& op) {
 +    switch (op.type) {
++        case IqType::Q4_K: return submit<IqType::Q4_K, Rows>(ctx, list, op);
 +        case IqType::Q8_0: return submit<IqType::Q8_0, Rows>(ctx, list, op);
 +        case IqType::IQ1_M: return submit<IqType::IQ1_M, Rows>(ctx, list, op);
 +        case IqType::IQ2_XXS: return submit<IqType::IQ2_XXS, Rows>(ctx, list, op);
@@ -356,10 +536,10 @@ index 0000000000000000000000000000000000000000..50a4045373f05e98a1c959d33284b7c2
 +} // namespace aurex
 diff --git a/tests/test_iq_xmx.cpp b/tests/test_iq_xmx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..a7bfb96b69e97af464d4f8e88535273851b82360
+index 0000000000000000000000000000000000000000..cdf1b6cab7865db48ce4e650c9bfd4384deae0a9
 --- /dev/null
 +++ b/tests/test_iq_xmx.cpp
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,120 @@
 +#include "aurex/ops_iq.hpp"
 +
 +#include <algorithm>
@@ -400,6 +580,10 @@ index 0000000000000000000000000000000000000000..a7bfb96b69e97af464d4f8e885352738
 +        for (int b = 0; b < blocks; ++b) {
 +            auto* block = w.get() + (row*blocks+b)*f.bytes;
 +            const uint16_t scale = std::bit_cast<uint16_t>(f16((row%13+1+b)/16.f));
++            if (f.type == IqType::Q4_K) {
++                for (int j = 0; j < 4; ++j) block[4+j] = block[12+j] = 1;
++                for (int j = 0; j < 128; ++j) block[16+j] = uint8_t(17*(j%8+1));
++            }
 +            if (f.type == IqType::Q8_0) {
 +                for (int j = 0; j < 32; ++j) block[2+j] = uint8_t(j%8-4);
 +            }
@@ -461,7 +645,7 @@ index 0000000000000000000000000000000000000000..a7bfb96b69e97af464d4f8e885352738
 +    tables[0].iq2xxs[0] = tables[0].iq2xs[0] = tables[0].iq2s[0] = 0x0807060504030201ULL;
 +    // IQ3 indices and high bits are zero in both halves.
 +    tables[0].iq3xxs[0] = tables[0].iq3s[0] = 0x04030201;
-+    constexpr Format formats[] = {{IqType::Q8_0,34,1}, {IqType::IQ1_M,56,1}, {IqType::IQ2_XXS,66,0.125f},
++    constexpr Format formats[] = {{IqType::Q4_K,144,1}, {IqType::Q8_0,34,1}, {IqType::IQ1_M,56,1}, {IqType::IQ2_XXS,66,0.125f},
 +        {IqType::IQ2_XS,74,0.125f}, {IqType::IQ2_S,82,0.125f},
 +        {IqType::IQ3_XXS,98,0.25f}, {IqType::IQ3_S,110,1}};
 +    for (const auto f : formats) {
@@ -476,3 +660,30 @@ index 0000000000000000000000000000000000000000..a7bfb96b69e97af464d4f8e885352738
 +    std::cerr << ex.what() << '\n';
 +    return 1;
 +}
+diff --git a/third_party/ggml/LICENSE b/third_party/ggml/LICENSE
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7dca554bcb802f98408383a864404e3aa4eacca
+--- /dev/null
++++ b/third_party/ggml/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2023-2026 The ggml authors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.

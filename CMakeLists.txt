@@ -1085,6 +1085,7 @@ target_link_libraries(AilaQwen4ExpInferRefAdapter PRIVATE
 add_library(AilaGsq STATIC
     src/utils/MemoryMappedFile.cpp
     src/models/gsq/Gguf.cpp
+    src/models/gsq/SparseAttention.cpp
     src/models/gsq/Quantization.cpp
     src/models/gsq/Qwen4Exp.cpp)
 target_compile_definitions(AilaGsq PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1098,18 +1099,29 @@ endif()
 add_executable(SerinaGsqCheck tools/SerinaGsqCheck.cpp)
 target_link_libraries(SerinaGsqCheck PRIVATE AilaGsq)
 
-if(EXISTS "${AILA_AUREX_DIR}/include/aurex/ops_iq.hpp")
-    add_library(AilaGsqArc STATIC src/models/gsq/ArcMoe.cpp)
+if(EXISTS "${AILA_AUREX_DIR}/include/aurex/ops_iq.hpp" AND
+   EXISTS "${AILA_AUREX_DIR}/include/aurex/ops_gguf.hpp")
+    add_library(AilaGsqArc STATIC
+        src/models/gsq/ArcMoe.cpp
+        src/models/gsq/ArcLinear.cpp
+        src/models/gsq/ArcDecoder.cpp)
     target_link_libraries(AilaGsqArc PUBLIC AilaGsq Aurex::aurex)
     target_include_directories(AilaGsqArc PRIVATE third_party)
     add_executable(AilaGsqArcTests tests/models/GsqArcTests.cpp)
     target_link_libraries(AilaGsqArcTests PRIVATE AilaGsqArc)
+    add_executable(SerinaGsqNative tools/SerinaGsqNative.cpp)
+    target_compile_definitions(SerinaGsqNative PRIVATE AILA_STATIC_LIB)
+    target_link_libraries(SerinaGsqNative PRIVATE AilaGsqArc AilaCore)
 endif()
 
 add_executable(AilaGsqTests tests/models/GsqTests.cpp)
 target_link_libraries(AilaGsqTests PRIVATE AilaGsq)
 add_test(NAME AilaGsqTests COMMAND AilaGsqTests)
 set_tests_properties(AilaGsqTests PROPERTIES LABELS "cpu;models;qwen4_exp" TIMEOUT 60)
+add_executable(AilaGsqSparseTests tests/models/GsqSparseTests.cpp)
+target_link_libraries(AilaGsqSparseTests PRIVATE AilaGsq)
+add_test(NAME AilaGsqSparseTests COMMAND AilaGsqSparseTests)
+set_tests_properties(AilaGsqSparseTests PROPERTIES LABELS "cpu;models;qwen4_exp" TIMEOUT 60)
 
 # Opt-in, real-checkpoint comparison. No GGML build dependency for Serina or CTest.
 if(SERINA_GGML_INCLUDE_DIR AND SERINA_GGML_BASE_LIBRARY)

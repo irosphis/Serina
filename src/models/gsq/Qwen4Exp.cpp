@@ -92,7 +92,7 @@ Qwen4Exp::Qwen4Exp(const std::string& mainPath, const std::string& plePath)
     }
     projection(main, "token_embd.weight", Hidden, 248320);
     projection(main, "output.weight", Hidden, 248320);
-    for (size_t i = 0; i < Layers; ++i) {
+    for (size_t i = 0; i < layers.size(); ++i) {
         const std::string prefix = "blk." + std::to_string(i) + ".ffn_";
         auto group = [&](const std::string& suffix, size_t count) {
             return Projections{

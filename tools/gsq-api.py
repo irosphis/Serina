@@ -1,4 +1,4 @@
-"""Keep the Serina HTTP contract while llama-server runs on a private Unix socket."""
+"""Authenticated local API for the GSQ Vulkan and native Arc backends."""
 
 import asyncio
 import hmac
@@ -14,6 +14,7 @@ from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from serve import loopback, report_ready
+import gsq_native
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / ".local/llama-b13304"
@@ -214,7 +215,11 @@ def normalize(data):
     return body
 
 
-def gateway(client, key):
+def gateway(client, key, native=None):
+    public = PUBLIC
+    if native:
+        public = dict(PUBLIC, data=[dict(PUBLIC["data"][0], backend="gsq-arc")])
+
     async def prepare(request, response):
         response.headers["Cache-Control"] = "no-store"
         if request.headers.get("Origin") == ORIGIN:
@@ -248,11 +253,13 @@ def gateway(client, key):
         return await handler(request)
 
     async def models(request):
-        return web.json_response(PUBLIC)
+        return web.json_response(public)
 
     async def chat(request):
         try:
             params = normalize(await request.json())
+            if native:
+                return await native.chat(request, params)
         except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
             return web.json_response(
                 {"error": {"code": "invalid_request", "message": str(exc)[:180]}}, status=400
@@ -303,14 +310,38 @@ async def context_ready(client):
         return False
 
 
-async def supervise():
+async def serve_native(key, stop):
+    worker = await gsq_native.Worker.start(CONTEXT)
+    try:
+        runner = web.AppRunner(
+            gateway(None, key, worker), access_log=None, handler_cancellation=True, shutdown_timeout=3
+        )
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, loopback, PORT).start()
+            print("Native Arc GSQ, 262144 tokens, host INT8 KV, local only", flush=True)
+            report_ready(loopback)
+            while not stop.is_set():
+                if worker.child.returncode is not None or worker.child.stdin.is_closing():
+                    raise RuntimeError("Native Arc worker stopped")
+                await asyncio.sleep(0.5)
+        finally:
+            await runner.cleanup()
+    finally:
+        await worker.close()
+
+
+async def supervise(native=False):
     os.umask(0o077)
     key = os.environ.pop("AILA_SERVER_API_KEY").encode()
     path = weights()
-    probe()
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    if native:
+        await serve_native(key, stop)
+        return
+    probe()
     with tempfile.TemporaryDirectory(dir=".local/api") as tmp:
         sock = str(Path(tmp).resolve() / "llama.sock")
         if len(os.fsencode(sock)) >= 108:
@@ -361,5 +392,12 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--check"]:
         weights()
         probe()
-    else:
+    elif sys.argv[1:] == ["--check-arc"]:
+        weights()
+        gsq_native.check()
+    elif sys.argv[1:] == ["--arc"]:
+        asyncio.run(supervise(native=True))
+    elif len(sys.argv) == 1:
         asyncio.run(supervise())
+    else:
+        raise SystemExit("Unknown gateway argument")

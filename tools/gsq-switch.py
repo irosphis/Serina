@@ -114,9 +114,9 @@ def health(target, smoke=False):
     request("/v1/models", auth=False)
     data = request("/v1/models")["data"]
     model = next(m for m in data if m["id"] == "serina")
-    expected = "qwen4exp_nf4" if target == "nf4" else "gsq325"
+    expected = "qwen4exp_nf4" if target == "nf4" else target
     if model.get("backend") != expected or (
-        target == "gsq325" and model.get("context_length") != 262144
+        target in ("gsq325", "gsq-arc") and model.get("context_length") != 262144
     ):
         raise RuntimeError("Backend or context mismatch")
     if smoke:
@@ -144,16 +144,17 @@ def switch(target):
 
 def locked_switch(target):
     original = selected()
-    if original not in ("nf4", "gsq325"):
+    if original not in ("nf4", "gsq325", "gsq-arc"):
         raise RuntimeError("Unknown original backend")
     if target == original:
         status()
         return
-    if target == "gsq325":
+    if target in ("gsq325", "gsq-arc"):
         if progress()[2] != 2:
             raise RuntimeError("GSQ 下载和校验尚未完成，保留原服务")
         subprocess.run(
-            [ROOT / ".local/gsq-python/bin/python3", "-I", "tools/gsq-api.py", "--check"],
+            [ROOT / ".local/gsq-python/bin/python3", "-I", "tools/gsq-api.py",
+             "--check-arc" if target == "gsq-arc" else "--check"],
             check=True,
             timeout=30,
         )
@@ -169,13 +170,12 @@ def locked_switch(target):
     try:
         write_selector(target)
         systemctl("restart")
-        health(target, smoke=target == "gsq325")
+        health(target, smoke=target in ("gsq325", "gsq-arc"))
     except BaseException:
         print(f"切换未通过，恢复 {original}", flush=True)
         write_selector(original)
-        if systemctl("is-active", check=False).stdout.strip() != "inactive":
-            systemctl("restart")
-            health(original)
+        systemctl("restart")
+        health(original)
         raise
     status()
 
@@ -186,7 +186,7 @@ if __name__ == "__main__":
     arg = sys.argv[1]
     if arg == "status":
         status()
-    elif arg in ("nf4", "gsq325"):
+    elif arg in ("nf4", "gsq325", "gsq-arc"):
         switch(arg)
     else:
-        raise SystemExit("Use status, nf4 or gsq325")
+        raise SystemExit("Use status, nf4, gsq325 or gsq-arc")

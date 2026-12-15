@@ -47,7 +47,7 @@ private:
     std::array<int64_t, 3> multipliers;
     std::array<int64_t, 16> offsets, vocab;
     int eos;
-    std::array<Layer, Layers> layers;
+    std::array<Layer, Layers + 1> layers; // last block is the MTP draft
 };
 
 } // namespace aila::gsq

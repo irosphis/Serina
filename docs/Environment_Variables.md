@@ -14,7 +14,7 @@ $env:AILA_KV_QUANT = "0"
 
 ## Serina native launcher
 
-These settings apply to the NF4 CLI and worker. The separate GGUF service has its own context configuration.
+These settings apply to the NF4 CLI and worker. Both GSQ services use 262144 tokens independently of these settings. The native GSQ decoder defaults to 192 expert slots per layer. Its standalone CLI accepts `--slots` and `--context` and reads the tokenizer from `SERINA_MODEL_DIR` (default `models/weights`). The service uses the pinned tokenizer at `models/weights/tokenizer-compat` and passes no API key to the decoder. MTP parity checking is confined to the CLI test harness.
 
 | Variable | Serina setting | Effect |
 | --- | --- | --- |

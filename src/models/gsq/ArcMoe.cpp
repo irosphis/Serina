@@ -1,4 +1,5 @@
 #include "ArcMoe.hpp"
+#include "ArcCommands.hpp"
 #include "ExpertSlots.hpp"
 
 #include <aurex/memory.hpp>
@@ -20,7 +21,7 @@ constexpr int F = Model::Intermediate;
 constexpr int R = Model::Used;
 constexpr int G = R + 1;
 constexpr size_t RouterBytes = (Model::Experts + 1) * H * sizeof(float);
-constexpr size_t MaxRoutedBytes = 3 * H * F / 256 * 110;
+constexpr size_t MaxRoutedBytes = 3 * H * F / 256 * 144;
 
 struct alignas(64) Parameters {
     uint64_t gu[G], down[G];
@@ -53,30 +54,12 @@ aurex::IqType gpu_type(Encoding type) {
         case Encoding::IQ2_S: return aurex::IqType::IQ2_S;
         case Encoding::IQ3_XXS: return aurex::IqType::IQ3_XXS;
         case Encoding::IQ3_S: return aurex::IqType::IQ3_S;
+        case Encoding::Q4_K: return aurex::IqType::Q4_K;
         case Encoding::Q8_0: return aurex::IqType::Q8_0;
         default: throw std::runtime_error("Unsupported Arc expert type");
     }
 }
 
-class Commands {
-public:
-    explicit Commands(aurex::Context& ctx) {
-        ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-        desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
-        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &list), "GSQ command list");
-    }
-    ~Commands() { zeCommandListDestroy(list); }
-    Commands(const Commands&) = delete;
-    Commands& operator=(const Commands&) = delete;
-
-    void Barrier() const {
-        ze_check(zeCommandListAppendBarrier(list, nullptr, 0, nullptr), "GSQ barrier");
-    }
-    void Copy(void* dst, const void* src, size_t bytes) const {
-        ze_check(zeCommandListAppendMemoryCopy(list, dst, src, bytes, nullptr, 0, nullptr), "GSQ copy");
-    }
-    ze_command_list_handle_t list = nullptr;
-};
 } // namespace
 
 struct ArcMoeWorkspace::Impl {

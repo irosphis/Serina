@@ -121,7 +121,7 @@ case "${1:-help}" in
                 -DAILA_AUREX_DIR=/serina/src/Aurex \
                 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
                 -DAILA_SYCL_AOT_DG2=ON -DAILA_SYCL_DEVICE_CODE_SPLIT=per_source
-            cmake --build native/build --target Aila SerinaGsqCheck AilaGsqArcTests --parallel "${SERINA_JOBS:-3}"'
+            cmake --build native/build --target Aila SerinaGsqCheck AilaGsqArcTests AilaGsqSparseTests SerinaGsqNative --parallel "${SERINA_JOBS:-3}"'
         ;;
     api-build)
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
@@ -151,6 +151,20 @@ case "${1:-help}" in
     gsq-env) exec bash tools/gsq-env.sh ;;
     gsq-fetch) exec python3 -I tools/gsq-fetch.py ;;
     gsq-verify) exec python3 -I tools/gsq-fetch.py --verify ;;
+    gsq-sparse)
+        shift
+        arc /serina/native/build/AilaGsqSparseTests "$@"
+        ;;
+    gsq-native)
+        select_gpu
+        exec 9>.local/gpu.lock
+        flock -n 9 || fail 'A770 已使用。请先停止 API 或使用当前 API'
+        arc_test_lock
+        [[ -x .local/native/build/SerinaGsqNative ]] || fail '请先运行 bash serina.sh build'
+        shift
+        mapfile -t shards < <(cut -d' ' -f3 tools/gsq.lock)
+        arc /serina/native/build/SerinaGsqNative "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$weights" "$@"
+        ;;
     gsq-check|gsq-arc)
         check_bin=SerinaGsqCheck
         if [[ $1 == gsq-arc ]]; then
@@ -164,6 +178,7 @@ case "${1:-help}" in
         arc "/serina/native/build/$check_bin" "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
         ;;
     gsq-status) exec python3 -I tools/gsq-switch.py status ;;
+    arc-enable) exec python3 -I tools/gsq-switch.py gsq-arc ;;
     gsq-enable) exec python3 -I tools/gsq-switch.py gsq325 ;;
     nf4-enable) exec python3 -I tools/gsq-switch.py nf4 ;;
     status) exec python3 -I tools/fetch.py status ;;
@@ -193,13 +208,19 @@ case "${1:-help}" in
         ;;
     _api-serve)
         [[ $# == 1 ]] || fail 'API 启动命令不接受附加参数'
-        if [[ -f .local/api/backend && $(<.local/api/backend) == gsq325 ]]; then
+        backend=nf4
+        [[ ! -f .local/api/backend ]] || backend=$(<.local/api/backend)
+        if [[ $backend == gsq325 || $backend == gsq-arc ]]; then
             select_gpu
             exec 9>.local/gpu.lock
             flock -n 9 || fail '已有 Serina 进程占用 A770'
             api_secret
+            if [[ $backend == gsq-arc ]]; then
+                exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --arc
+            fi
             exec .local/gsq-python/bin/python3 -I tools/gsq-api.py
         fi
+        [[ $backend == nf4 ]] || fail "Unknown API backend"
         native=native/
         if [[ ! -e .local/native/http/.verified ]]; then
             native=
@@ -250,6 +271,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..39] [--bench]|gsq-status|gsq-enable|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac
