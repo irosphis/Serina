@@ -70,6 +70,34 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await api.context_ready(self.local)
 
+    async def test_private_listener_reconnect(self):
+        # Simulate a private interface with a second loopback address. Use
+        # ephemeral ports and keep the real host and its network untouched.
+        flag = Path(self.tmp.name) / "gsq-tailscale"
+        runner = web.AppRunner(api.gateway(self.local, b"demo"))
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        stop = asyncio.Event()
+        seen = []
+
+        async def tick(_):
+            seen.append({host for host, port in runner.addresses})
+            if len(seen) == 1:
+                flag.touch()
+            if len(seen) == 4:
+                flag.unlink()
+            if len(seen) == 5:
+                stop.set()
+
+        clock = Mock(sleep=AsyncMock(side_effect=tick), to_thread=asyncio.to_thread)
+        clock.get_running_loop.return_value.time.side_effect = lambda: 20 * len(seen)
+        with (patch.object(api, "asyncio", clock), patch.object(api, "PORT", 0),
+              patch.object(api, "TAILSCALE", flag), patch.object(api, "report_ready"),
+              patch.object(api, "private_address", side_effect=["127.0.0.2", None, "127.0.0.3"])):
+            await api.serve_sites(runner, stop, Mock(returncode=None, stdin=None))
+        local = {"127.0.0.1"}
+        self.assertEqual(seen, [local, local | {"127.0.0.2"}, local, local | {"127.0.0.3"}, local])
+
     async def test_access(self):
         for path in ["/health", api.MODELS, api.CHAT]:
             r = await self.client.get(path)

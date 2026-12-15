@@ -40,7 +40,7 @@ bash serina.sh gsq-arc --layer 0 --bench
 
 ## 3.25 位 GGUF 与 256K
 
-GSQ 版只在本机 `http://127.0.0.1:8787/v1` 提供服务。部署、切换和内存估算见 [GSQ 3.25 使用说明](docs/gsq325.md)。执行 `bash serina.sh gsq-status` 查看实际在线后端和窗口。服务正在运行时，可直接切换引擎。切换会校验文件、等待空闲、短暂重启并验证回答。地址、密钥和模型名 `serina` 保持不变。
+GSQ 版默认在本机 `http://127.0.0.1:8787/v1` 提供服务。需要手机接入时可[启用 Tailscale 私网入口](docs/gsq325.md#客户端)。部署、切换和内存估算见 [GSQ 3.25 使用说明](docs/gsq325.md)。执行 `bash serina.sh gsq-status` 查看实际在线后端和窗口。服务正在运行时，可直接切换引擎。切换会校验文件、等待空闲、短暂重启并验证回答。地址、密钥和模型名 `serina` 保持不变。
 
 ```bash
 bash serina.sh fast-enable # 原生 GSQ，256 个专家全部常驻，后端标识 gsq-fast
@@ -126,7 +126,7 @@ bash serina.sh api
 - 模型默认放在 `models/weights`。已有同版文件时，可先设置 `export SERINA_MODEL_DIR="/已有模型目录"`，跳过下载。`verify` 按 [SHA-256 清单](models/qwen4-nf4.sha256) 逐文件核对，若辅助模型已下载，会一并校验。成功时没有输出。启动时只核对所选模型文件长度。
 - `smoke` 的算术题应答 42。`check` 依次检查算术、中文提取、多轮记忆和长文本检索。预期依次为 63、周六和北厅、周三、KJ-7826。两者都要核对实际回答，进程退出码只反映运行状态。
 
-部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。服务会在本机回环地址和 `tailscale0` 的私网 IPv4 地址监听。首次安装后不需要再登录电脑启动 API。
+部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。NF4 默认同时监听本机回环和 `tailscale0` 的私网 IPv4 地址。GSQ 通过本机开关启用第二个地址。首次安装后不需要再登录电脑启动 API。
 
 ## 命令行参数
 

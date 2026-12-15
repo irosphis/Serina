@@ -2,14 +2,14 @@
 
 NF4 模式下，手机、电脑和网页共用同一个 OpenAI 兼容 API。服务端开机自动加载模型，保持电脑开机、联网和唤醒即可。远程设备需要能通过 [Tailscale 私有网络](https://tailscale.com/docs/how-to/quickstart)访问它。无需 SSH 登录或切换服务模式。
 
-GSQ 3.25 仅供本机使用。切换后请以 `bash serina.sh gsq-status` 显示的窗口为准。GSQ 对应 262144，下面的 131072 和限速说明适用于 NF4。详见 [GSQ 3.25](gsq325.md)。
+GSQ 3.25 启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用下面的手机地址、密钥和模型 ID。GSQ 窗口为 256K，切换后可用 `bash serina.sh gsq-status` 核对。
 
 ## 接口
 
 - Base URL 为 `http://SERVER_TAILSCALE_IP:8787/v1`，模型 ID 为 `serina`。若更换 Tailscale 地址，请用新地址替换 IP。
 - 服务端本机也可访问 `http://127.0.0.1:8787/v1`。两个地址共用一份模型、一个推理槽位和同一密钥。
 - 新设备需要密钥时，在项目目录执行 `bash serina.sh api-key`，私下复制整行。密钥保存在 `.local/api/key`，权限为 600，已排除在版本控制之外。不要把密钥放进网址或聊天记录。
-- 服务由 systemd 管理。首次加载一般需要十几秒。若启动时未分配 Tailscale IPv4，先开放本机访问，检测到私网地址后会自动重载。详见[服务维护](../README.md#服务维护)。
+- 服务由 systemd 管理。首次加载一般需要十几秒。若启动时未分配 Tailscale IPv4，先开放本机访问，检测到私网地址后 NF4 会自动重载，GSQ 会添加监听并保留模型和缓存。详见[服务维护](../README.md#服务维护)。
 
 ## 手机端
 
@@ -24,8 +24,8 @@ GSQ 3.25 仅供本机使用。切换后请以 `bash serina.sh gsq-status` 显示
 | Base URL | `http://SERVER_TAILSCALE_IP:8787/v1`，各设备共用 |
 | API Key | 复制 `api-key` 输出的整行密钥，输入框里不加 Bearer 前缀 |
 | 模型 ID | `serina` |
-| 上下文长度 | 128K（131072） |
-| 最大输出 | 131072，允许 Serina 用完本轮剩余空间。希望限制单次生成时可填更小的值 |
+| 上下文长度 | GSQ 256K（262144），NF4 默认 128K（131072） |
+| 最大输出 | 可省略或按上方窗口填写，实际按本轮剩余空间分配 |
 | 输入类型 | 文本 |
 | 思考 | 可打开并勾选 low、high、xhigh，在对话里选择档位或不思考 |
 | 流式响应 | 开启 |

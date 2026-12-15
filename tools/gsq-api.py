@@ -1,4 +1,4 @@
-"""Authenticated local API for the GSQ Vulkan and native Arc backends."""
+"""Authenticated loopback and optional Tailscale API for the GSQ backends."""
 
 import asyncio
 import hmac
@@ -13,7 +13,7 @@ import aiohttp
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from serve import loopback, report_ready
+from serve import loopback, private_address, report_ready
 import gsq_native
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +24,7 @@ ORIGIN = "https://web.chatboxai.app"
 CHAT = "/v1/chat/completions"
 MODELS = "/v1/models"
 PORT = 8787
+TAILSCALE = ROOT / ".local/api/gsq-tailscale"
 NIX = "/run/current-system/sw/share/nix-ld/lib"
 # Keep the model ID stable for local clients. Both loaders are text-only here.
 PUBLIC = {
@@ -310,6 +311,38 @@ async def context_ready(client):
         return False
 
 
+async def serve_sites(runner, stop, child):
+    """Keep loopback and the loaded model alive across Tailscale reconnects."""
+    await web.TCPSite(runner, loopback, PORT).start()
+    host = site = None
+    loop = asyncio.get_running_loop()
+    next_check = 0
+    while not stop.is_set():
+        if child.returncode is not None or (child.stdin is not None and child.stdin.is_closing()):
+            raise RuntimeError("GSQ worker stopped")
+        if loop.time() >= next_check:
+            address = await asyncio.to_thread(private_address) if TAILSCALE.is_file() else None
+            previous = host
+            if address != host:
+                if site is not None:
+                    await site.stop()
+                    site = host = None
+                if address:
+                    candidate = web.TCPSite(runner, address, PORT)
+                    try:
+                        await candidate.start()
+                    except OSError as exc:
+                        # aiohttp registers a site before binding its socket.
+                        await candidate.stop()
+                        print(f"Tailscale listener unavailable, retrying in 10 s ({exc})", flush=True)
+                    else:
+                        site, host = candidate, address
+            if not next_check or previous != host:
+                report_ready(host or loopback)
+            next_check = loop.time() + 10
+        await asyncio.sleep(0.5)
+
+
 async def serve_native(key, stop, resident):
     worker = await gsq_native.Worker.start(CONTEXT, resident)
     try:
@@ -318,13 +351,8 @@ async def serve_native(key, stop, resident):
         )
         await runner.setup()
         try:
-            await web.TCPSite(runner, loopback, PORT).start()
-            print(f"{worker.backend}, {CONTEXT} tokens, INT8 KV, local only", flush=True)
-            report_ready(loopback)
-            while not stop.is_set():
-                if worker.child.returncode is not None or worker.child.stdin.is_closing():
-                    raise RuntimeError("Native Arc worker stopped")
-                await asyncio.sleep(0.5)
+            print(f"{worker.backend}, {CONTEXT} tokens, INT8 KV", flush=True)
+            await serve_sites(runner, stop, worker.child)
         finally:
             await runner.cleanup()
     finally:
@@ -367,13 +395,8 @@ async def supervise(native=False, resident=False):
                 )
                 await runner.setup()
                 try:
-                    await web.TCPSite(runner, loopback, PORT).start()
-                    print("GSQ 3.25 bpw, 262144 tokens, Q8_0 KV, local only", flush=True)
-                    report_ready(loopback)
-                    while not stop.is_set():
-                        if child.returncode is not None:
-                            raise RuntimeError("llama-server exited")
-                        await asyncio.sleep(0.5)
+                    print(f"GSQ 3.25 bpw, {CONTEXT} tokens, Q8_0 KV", flush=True)
+                    await serve_sites(runner, stop, child)
                 finally:
                     await runner.cleanup()
         finally:
