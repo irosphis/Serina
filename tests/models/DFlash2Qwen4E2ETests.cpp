@@ -148,13 +148,17 @@ int main(int argc, char** argv) {
         else if (a == "--freeze-experts") freeze_experts = true;
     }
 
-    const std::string target_dir = "/mnt/win-models/QwenModels/Qwen4-35B-A3B-BNB-NF4";
-    const char* home = std::getenv("HOME");
-    const std::string draft_dir = std::string(home ? home : "/home/axis") + "/models/Qwen4-35B-A3B-Dflash2";
-
-    if (!fs::exists(target_dir) || !fs::exists(draft_dir)) {
-        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found.\n";
+    const char* target_path = std::getenv("SERINA_MODEL_DIR");
+    const char* draft_path = std::getenv("SERINA_DRAFT_DIR");
+    if (!draft_path || !*draft_path) {
+        std::cout << "[SKIP] Set SERINA_MODEL_DIR and SERINA_DRAFT_DIR or run bash serina.sh test-native --with-dflash2.\n";
         return 77;
+    }
+    const std::string target_dir = target_path ? target_path : "";
+    const std::string draft_dir = draft_path;
+    if (!fs::is_directory(target_dir) || !fs::is_directory(draft_dir)) {
+        std::cerr << "[FAIL] Check NF4 target: " << target_dir << " | DFlash2 draft: " << draft_dir << "\n";
+        return 1;
     }
 
     // Reserve extra VRAM headroom so Qwen4Exp adaptive expert cache leaves room for DFlash2.

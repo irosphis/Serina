@@ -75,24 +75,26 @@ The model's extra Q4_K block receives the preceding residual and the next token 
 
 On 2026-12-15 the local service ran `bash serina.sh api-test --soak` on one A770 16 GB. The three Chinese science prompts from the [earlier NF4 measurement](measurements.md) ran six times each. Every request used temperature zero, no thinking, an independent context and a 384-token output limit. Each output reached that limit. Repeated answers matched the first run for each prompt. Speed is the reported completion count minus one divided by elapsed time between first and last content events.
 
-| Metric | GSQ-RCO 3.25-bit, 18 streamed API requests |
-| --- | ---: |
-| Median decode rate | 65.96 tokens/s |
-| Range | 65.53–65.99 tokens/s |
-| Median first content | 0.628 s |
-| Wall time including prompt processing | 115.86 s |
-| Peak resident VRAM | 14,314 MiB |
-| Minimum system memory available | 25,511 MiB |
-| Mean GPU compute busy | 98.57% |
-| Mean CPU use | 1.01 logical cores |
-| Board power and energy over the run | 180.04 W and 5.79 Wh |
-| GPU temperature, start to peak | 66–74 °C |
+| Metric for 18 streamed requests | Unpaced GSQ-RCO 3.25-bit | Same model with 60 tokens/s pacing |
+| --- | ---: | ---: |
+| Median decode rate | 65.96 tokens/s | 60.00 tokens/s |
+| Range at client precision | 65.53–65.99 tokens/s | 60.00–60.00 tokens/s |
+| Median first content | 0.628 s | 0.628 s |
+| Wall time including prompt processing | 115.86 s | 126.09 s |
+| Peak resident VRAM | 14,314 MiB | 14,314 MiB |
+| Minimum system memory available | 25,511 MiB | 25,725 MiB |
+| Mean GPU compute busy | 98.57% | 90.53% |
+| Mean CPU use | 1.01 logical cores | 0.93 logical cores |
+| Board power and energy over the run | 180.04 W and 5.79 Wh | 170.80 W and 5.98 Wh |
+| GPU temperature, start to peak | 66–74 °C | 60–72 °C |
 
-No thermal or PL1 throttle flags or new swap writes were observed. The prior NF4 runs used the CLI, MTP and a different window. Their medians were 59.4 tokens/s with the pacing target and 86.3 uncapped. This comparison describes the two deployed configurations. It does not isolate weight precision.
+The native service passes `SERINA_TPS` to the decoder, where a per-request clock paces accepted tokens before delivery. Prompt processing and the first token have no extra wait. Both runs had zero thermal or PL1 throttle flags and no observed swap writes. Starting temperatures differed. The paced run used less average board power and took longer, increasing total board energy for this workload.
 
-The authenticated local SSE test (`bash serina.sh api-test --speed`) ran three independent 384-token Chinese responses after warmup. At temperature zero with reasoning off, client rates were 65.01, 64.99 and 64.97 tokens/s. Median time to first content was 0.623 s. A separate 256-token request on hydrothermal vents reached 60.62 tokens/s with temperature 0.7 and top-p 0.9. The same question at temperature zero reached 65.46 tokens/s. The loaded process retained 14,313 MiB of VRAM at idle, with zero compute activity and 38 W of board power over a 4.5-second sample.
+The prior NF4 runs used the CLI, MTP and a different window. Their medians were 59.4 tokens/s with the pacing target and 86.3 uncapped. This comparison describes the two deployed configurations. It does not isolate weight precision.
 
-On the NixOS A770, the 8192-token retrieval test used the inventory passage from [the test workload](../tools/workload.py) extended to 530 records, 453 repetitions of “ river”, and a request to quote the original code and explain it. The warmed resident decoder returned KJ-7826 and produced 384 tokens at 60.02 tokens/s with greedy decoding and reasoning off. Reading the prompt took 118.27 s. Peak process VRAM was 14,314 MiB, mean board power including loading was 174.95 W, and peak GPU temperature was 74 °C. Sampling at 100 ms found no thermal or PL1 throttling.
+The earlier unpaced local SSE test (`bash serina.sh api-test --speed`) ran three independent 384-token Chinese responses after warmup. At temperature zero with reasoning off, client rates were 65.01, 64.99 and 64.97 tokens/s. Median time to first content was 0.623 s. A separate 256-token request on hydrothermal vents reached 60.62 tokens/s with temperature 0.7 and top-p 0.9. The same question at temperature zero reached 65.46 tokens/s. The loaded process retained 14,313 MiB of VRAM at idle, with zero compute activity and 38 W of board power over a 4.5-second sample.
+
+On the NixOS A770, the unpaced 8192-token retrieval test used the inventory passage from [the test workload](../tools/workload.py) extended to 530 records, 453 repetitions of “ river”, and a request to quote the original code and explain it. The warmed resident decoder returned KJ-7826 and produced 384 tokens at 60.02 tokens/s with greedy decoding and reasoning off. Reading the prompt took 118.27 s. Peak process VRAM was 14,314 MiB, mean board power including loading was 174.95 W, and peak GPU temperature was 74 °C. Sampling at 100 ms found no thermal or PL1 throttling.
 
 A second build forced the handoff at 8192 for the same input. Its first 48 tokens matched the resident response byte for byte. It processed the prompt in 118.84 s, then generated at 12.68 tokens/s including the handoff. Peak VRAM reached 14,810 MiB. This isolated the host transition without a full 32K or 256K generation run.
 
@@ -110,6 +112,19 @@ The following runs used the same pinned weights, A770, Chinese question, reasoni
 The three native outputs were byte-identical with 89.03% routed cache hits. The 192-slot setup reserved extra headroom. The original native service passed authenticated single and multi-turn requests, cancellation with a subsequent clean request, deterministic seeded sampling, a six-token thinking budget and a 192-token SSE response at 13.4 tokens/s with a 2.75 s first content delay. Reproduce the short CLI question with `--no-think --max-tokens 96 --prompt '请用中文详细解释为什么天空是蓝色的，并描述日落时天空颜色变化的原因。'`. [Deployment and checks](gsq325.md) include the backend switch and rollback.
 
 A real 2115-token retrieval prompt put the code word 蓝鲸 before 2056 repetitions of “ river” and queried it at the end. The native SSE worker crossed the sparse boundary, emitted 33 prefill progress frames and returned 蓝鲸 in two tokens. Prompt processing took 165.31 seconds. Over the 167-second monitored run the GPU peaked at 61 °C and 11011 MiB of resident VRAM, averaged 114.87 W board power and showed no thermal or PL1 throttle flags. Process-tree peak RSS was 9901 MiB including file mappings. The repetitive input gave 99.19% expert cache hits. This is a boundary test on a single prompt. Long diverse documents can require many more expert transfers.
+
+### NF4 and DFlash2 verification
+
+With the GPU free, `bash serina.sh test-native --with-dflash2` runs the [NF4 end-to-end test](../tests/models/DFlash2Qwen4E2ETests.cpp) against the local NF4 target and [BF16 draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). The launcher resolves both [model paths](Environment_Variables.md#serina-native-launcher) before starting CTest. Without a draft path the binary returns 77 for an optional skip. Explicitly requesting the pair with incomplete files fails the launcher checks.
+
+The A770 ran one warmed, unpaced greedy pair per English prompt with 128 generated tokens and a 4096-token window. The standalone test compares ordinary NF4 with DFlash2 on the same loaded target. The second run disables adaptive expert swaps after warmup with `--freeze-experts`. All rates exclude prompt processing.
+
+| Expert swaps | Ordinary median (tokens/s) | DFlash2 median (tokens/s) | First different token index, zero-based (code, math, QA) | Fully matching pairs |
+| --- | ---: | ---: | --- | ---: |
+| Adaptive | 73.5 | 120.5 | 16, 7, 39 | 0/3 |
+| Frozen | 75.8 | 112.0 | 40, 7, 10 | 0/3 |
+
+Both runs passed the five-token budget check and matched all 16 continuation tokens after rollback. These checks determine the CTest result. The three full-response comparisons are diagnostic. Freezing swaps did not eliminate divergence. This test measures neither answer quality nor GSQ performance. The GSQ resident graph currently supports ordinary decoding only.
 
 ## 1. Hardware & Model Overview
 

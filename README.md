@@ -15,7 +15,9 @@ bash serina.sh test-cpu
 bash serina.sh api-build
 ```
 
-`bash serina.sh test-native` 另含 GPU 算子和 Qwen4Exp 测试。可选的 DFlash2 端到端测试会在缺少它指定的模型路径时跳过。实机性能测量单独执行。原生 CLI 和 Worker 位于 `.local/native/build`，服务端位于 `.local/native/http`。服务端测试通过才写入 `.verified`。首次原生构建前，已有安装可回退到旧版二进制。旧的 `.local/src/Aila` 仅留在本机备份，不参与编译。权重、密钥、上传内容、构建产物均不入库。
+`bash serina.sh test-native` 另含 GPU 算子和 Qwen4Exp 测试。默认跳过占用整张显卡的 NF4 + DFlash2 端到端测试。要运行这项测试，请先停用 API 并执行 `bash serina.sh test-native --with-dflash2`。启动器会检查 `models/weights` 和 `models/draft`，缺文件时会报错。测试完成后可用 `systemctl --user start serina-api` 恢复服务。测试的通过条件和逐词对照结果见[实测说明](docs/Qwen4Exp_A770.md#nf4-and-dflash2-verification)。
+
+原生 CLI 和 Worker 位于 `.local/native/build`，服务端位于 `.local/native/http`。服务端测试通过才写入 `.verified`。首次原生构建前，已有安装可回退到旧版二进制。旧的 `.local/src/Aila` 仅留在本机备份，不参与编译。权重、密钥、上传内容、构建产物均不入库。
 
 ## 原生 GSQ 验证
 
@@ -48,7 +50,7 @@ bash serina.sh gsq-status
 bash serina.sh gsq-enable  # 切回 Vulkan，后端标识 gsq325
 ```
 
-原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。高速模式用更多显存换取更高的生成速度。前 32K 词元的注意力缓存在 GPU，超过后转入主机内存，生成会变慢。长提示仍需逐词处理。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。以下 128K 配置、60 词元每秒目标和实测成绩对应 NF4。
+原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。高速模式用更多显存换取更高的生成速度。前 32K 词元的注意力缓存在 GPU，超过后转入主机内存，生成会变慢。长提示仍需逐词处理。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。原生 GSQ 与 NF4 默认都按每秒 60 词元控制生成速度，思考与正文共用额度。以下 128K 配置和实测成绩对应 NF4。
 
 ## NF4 日常使用
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux counterpart of the upstream CTest tiers. No real checkpoints are passed to the tests.
+# Linux CTest tiers. The explicit --with-dflash2 launcher supplies the two model directories.
 set -euo pipefail
 cd /serina/native/build
 jobs=${SERINA_JOBS:-3}

@@ -120,10 +120,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         child = Mock()
         child.stdout = asyncio.StreamReader()
         child.stdout.feed_data(f"ready {api.CONTEXT}\n".encode())
-        with (patch.object(api.gsq_native, "check"),
+        with (patch.dict(api.os.environ, {"SERINA_TPS": "60", "AILA_SERVER_API_KEY": "demo"}),
+              patch.object(api.gsq_native, "check"),
               patch.object(asyncio, "create_subprocess_exec", return_value=child) as start):
             worker = await api.gsq_native.Worker.start(api.CONTEXT, resident=True)
         self.assertIn("--resident", start.call_args.args)
+        env = start.call_args.kwargs["env"]
+        self.assertEqual(env["SERINA_TPS"], "60")
+        self.assertNotIn("AILA_SERVER_API_KEY", env)
         async with TestClient(TestServer(api.gateway(None, b"demo", worker))) as client:
             self.assertEqual((await client.get(api.MODELS)).status, 401)
             r = await client.get(api.MODELS, headers=AUTH)

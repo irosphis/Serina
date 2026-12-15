@@ -14,11 +14,13 @@ $env:AILA_KV_QUANT = "0"
 
 ## Serina native launcher
 
-These settings apply to the NF4 CLI and worker. Both GSQ services use 262144 tokens independently of these settings. The native GSQ decoder defaults to 192 expert slots per layer. Its standalone CLI accepts `--slots` and `--context` and reads the tokenizer from `SERINA_MODEL_DIR` (default `models/weights`). The service uses the pinned tokenizer at `models/weights/tokenizer-compat` and passes no API key to the decoder. MTP parity checking is confined to the CLI test harness.
+The NF4 CLI and worker use the settings below. All GSQ services use 262144 tokens independently of the NF4 context setting. The Vulkan backend ignores `SERINA_TPS`. The native GSQ decoder defaults to 192 expert slots per layer. Its standalone CLI accepts `--slots` and `--context` and reads the tokenizer from `SERINA_MODEL_DIR` (default `models/weights`). The service uses the pinned tokenizer at `models/weights/tokenizer-compat` and passes no API key to the decoder. MTP parity checking is confined to the CLI test harness.
 
 | Variable | Serina setting | Effect |
 | --- | --- | --- |
-| `SERINA_TPS` | 60 | Per-generation pacing for accepted tokens, shared by CLI and single-slot API code. Set to 0 to disable. The raw engine defaults to 0. |
+| `SERINA_TPS` | 60 | Accepted tokens per second for NF4, `gsq-native`, `gsq-arc` and `gsq-fast`. Reasoning and content share one clock per generation. Prompt processing and the first token have no delay. Short bursts can catch up. This leaves the output budget and hardware power limits unchanged. Set to 0 at process startup for unpaced benchmarks. Raw engines default to 0. |
+| `SERINA_MODEL_DIR` | `models/weights` | NF4 model directory, tokenizer directory for the standalone GSQ CLI and target directory for the DFlash2 test. |
+| `SERINA_DRAFT_DIR` | `models/draft` with `test-native --with-dflash2` | BF16 draft directory for the NF4 end-to-end test. An explicit nonempty value also opts `test-native` into this test. The launcher takes the GPU lock and verifies both file inventories. Direct CTest runs need both paths to run this test. |
 | `SERINA_RELEASE_CACHE` | 1 | Linux only. Advise release of expert-only shards 12 through 15 for the pinned NF4 files. The raw engine defaults to 0. |
 | `SERINA_API_CONTEXT` | 131072 | NF4 API total context. The launcher accepts 32768, 65536, 131072 and 262144. |
 | `SERINA_FIT_OUTPUT` | 1 in the API | Clamp requested output length to available space after rendering the prompt. |

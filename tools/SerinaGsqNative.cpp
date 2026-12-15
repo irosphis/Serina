@@ -1,4 +1,5 @@
 #include "models/gsq/ArcDecoder.hpp"
+#include "generation/TokenPacer.hpp"
 #include "utils/Tokenizer.hpp"
 #include <aurex/context.hpp>
 
@@ -170,7 +171,11 @@ std::string generate(ArcDecoder& decoder, const Tokenizer& tokenizer, const std:
     size_t generated = 0;
     std::string response;
     size_t proposals = 0, accepted = 0;
+    // Pace accepted tokens inside the worker, including reasoning and
+    // non-streamed replies. The first token and prompt ingestion never wait.
+    aila::generation::TokenPacer pacer;
     auto emit = [&](int id) {
+        pacer.Wait();
         auto piece = tokenizer.decode(id);
         if (sampling) frame(piece);
         else {

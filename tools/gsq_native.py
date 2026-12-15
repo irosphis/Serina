@@ -88,7 +88,7 @@ class Worker:
         check()
         files = [ROOT / "models/gsq325" / row.split()[2]
                  for row in (ROOT / "tools/gsq.lock").read_text().splitlines()]
-        env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "XDG_RUNTIME_DIR", "TMPDIR")
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "USER", "LANG", "XDG_RUNTIME_DIR", "TMPDIR", "SERINA_TPS")
                if k in os.environ}
         env.update(SERINA_ROOT=str(ROOT), ONEAPI_DEVICE_SELECTOR="level_zero:0")
         child = await asyncio.create_subprocess_exec(

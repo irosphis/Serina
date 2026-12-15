@@ -33,6 +33,11 @@ with open(".local/api/key", "x") as f:
     export AILA_SERVER_API_KEY
 }
 
+token_rate() {
+    export SERINA_TPS="${SERINA_TPS:-60}"
+    [[ $SERINA_TPS =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'SERINA_TPS 应为 0 到 999 的整数'
+}
+
 inference_defaults() {
     select_gpu
     exec 9>.local/gpu.lock
@@ -40,8 +45,7 @@ inference_defaults() {
     check_sizes "$weights" models/qwen4-nf4.sizes
     export AILA_Q4E_PLE_PREFETCH="${AILA_Q4E_PLE_PREFETCH:-1}"
     export SERINA_RELEASE_CACHE="${SERINA_RELEASE_CACHE:-1}"
-    export SERINA_TPS="${SERINA_TPS:-60}"
-    [[ $SERINA_TPS =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'SERINA_TPS 应为 0 到 999 的整数'
+    token_rate
 }
 
 prepare_aurex() {
@@ -130,6 +134,18 @@ case "${1:-help}" in
         ;;
     test|test-cpu|test-native)
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
+        if [[ $1 == test-native && ( ${2:-} == --with-dflash2 || -n ${SERINA_DRAFT_DIR:-} ) ]]; then
+            # This optional real-model test must not share the card with the API.
+            exec 9>.local/gpu.lock
+            flock -n 9 || fail '已有 Serina 进程占用 A770，请先关闭另一个聊天或 API 进程'
+            check_sizes "$weights" models/qwen4-nf4.sizes
+            draft="${SERINA_DRAFT_DIR:-$PWD/models/draft}"
+            check_sizes "$draft" models/dflash2.sizes
+            SERINA_MODEL_DIR=$(realpath "$weights")
+            SERINA_DRAFT_DIR=$(realpath "$draft")
+            export SERINA_MODEL_DIR SERINA_DRAFT_DIR
+            export SERINA_RELEASE_CACHE="${SERINA_RELEASE_CACHE:-1}"
+        fi
         if [[ $1 != test-cpu ]]; then select_gpu; arc_test_lock; fi
         arc bash /serina-src/tools/test-native.sh "$1"
         ;;
@@ -156,6 +172,7 @@ case "${1:-help}" in
         arc /serina/native/build/AilaGsqSparseTests "$@"
         ;;
     gsq-native)
+        token_rate
         select_gpu
         exec 9>.local/gpu.lock
         flock -n 9 || fail 'A770 已使用。请先停止 API 或使用当前 API'
@@ -212,6 +229,7 @@ case "${1:-help}" in
         backend=nf4
         [[ ! -f .local/api/backend ]] || backend=$(<.local/api/backend)
         if [[ $backend == gsq325 || $backend == gsq-arc || $backend == gsq-fast ]]; then
+            if [[ $backend != gsq325 ]]; then token_rate; fi
             select_gpu
             exec 9>.local/gpu.lock
             flock -n 9 || fail '已有 Serina 进程占用 A770'
@@ -274,6 +292,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac
