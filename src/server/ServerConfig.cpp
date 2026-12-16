@@ -14,7 +14,10 @@
 #define AILA_SERVER_TEXT "AilaServer.exe"
 #define AILA_SPLIT_WORKER_TEXT "aila_runtime\\AilaWorker.exe"
 #else
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <sys/resource.h>
 #include <unistd.h>
 extern char** environ;
 #define AILA_WORKER_FILE_NAME "AilaWorker"
@@ -181,6 +184,9 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
     return model == other.model &&
            backend == other.backend &&
            kvType == other.kvType &&
+           llmDeviceSelector == other.llmDeviceSelector &&
+           mediaDeviceSelector == other.mediaDeviceSelector &&
+           processPriority == other.processPriority &&
            host == other.host &&
            port == other.port &&
            corsOrigin == other.corsOrigin &&
@@ -463,8 +469,26 @@ bool IsValidKvType(std::string_view value) noexcept {
     return value == "auto" || value == "bf16" || value == "int8";
 }
 
+// ONEAPI_DEVICE_SELECTOR values such as "level_zero:0" or "level_zero:gpu:1".
+// Empty means "inherit the server process environment".
+bool IsValidDeviceSelector(std::string_view value) noexcept {
+    if (value.empty()) return true;
+    if (value.size() > 256 || !ValidUtf8(value)) return false;
+    for (const unsigned char ch : value) {
+        const bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' ||
+                        ch == ':' || ch == ',' || ch == '*' || ch == '+' || ch == ';' || ch == '!';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool IsValidMtpMode(std::string_view value) noexcept {
     return value == "auto" || value == "on" || value == "off";
+}
+
+bool IsValidProcessPriority(std::string_view value) noexcept {
+    return value == "normal" || value == "above_normal" || value == "high";
 }
 
 bool IsValidTemperature(double value) noexcept {
@@ -620,6 +644,18 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
     }
+    if (!IsValidDeviceSelector(config.llmDeviceSelector)) {
+        InvalidParam("restart_required.llm_device_selector",
+                     "llm_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+    }
+    if (!IsValidDeviceSelector(config.mediaDeviceSelector)) {
+        InvalidParam("restart_required.media_device_selector",
+                     "media_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+    }
+    if (!IsValidProcessPriority(config.processPriority)) {
+        InvalidParam("restart_required.process_priority",
+                     "process_priority must be normal, above_normal or high");
+    }
     if (config.kvType == "int8" && config.backend != "qwen4exp_nf4" && config.backend != "auto") {
         InvalidParam("restart_required.kv_type", "kv_type int8 is only supported by qwen4exp_nf4");
     }
@@ -644,8 +680,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (config.ttsMaxSeq < 32 || config.ttsMaxSeq > 262144) {
         InvalidParam("restart_required.tts_max_seq", "tts_max_seq must be in 32..262144");
     }
-    if (config.context < 32 || config.context > 262144) {
-        InvalidParam("restart_required.context", "context must be in 32..262144");
+    if (config.context < 32 || config.context > 1048576) {
+        InvalidParam("restart_required.context", "context must be in 32..1048576");
     }
     if (config.prefillChunkSize < 1 || config.prefillChunkSize > 8192) {
         InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..8192");
@@ -659,8 +695,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidMtpMode(config.mtp)) {
         InvalidParam("restart_required.mtp", "mtp must be auto, on or off");
     }
-    if (config.mtpMaxContext < 2 || config.mtpMaxContext > 262144) {
-        InvalidParam("restart_required.mtp_max_context", "mtp_max_context must be in 2..262144");
+    if (config.mtpMaxContext < 2 || config.mtpMaxContext > 1048576) {
+        InvalidParam("restart_required.mtp_max_context", "mtp_max_context must be in 2..1048576");
     }
     if (!IsValidMemorySampleMs(config.memorySampleMs)) {
         InvalidParam("restart_required.memory_sample_ms", "memory_sample_ms must be 0 or 100..60000");
@@ -777,7 +813,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
     if (root.isMember("restart_required")) {
         const auto& rr = root["restart_required"];
         CheckAllowedFields(rr, {
-            "model", "backend", "kv_type", "host", "port", "cors_origin", "api_key",
+            "model", "backend", "kv_type", "llm_device_selector", "media_device_selector",
+            "process_priority", "host", "port", "cors_origin", "api_key",
             "enable_webui", "log_file",
             "asr_model", "align_model", "tts_model", "yolo_model",
             "asr_max_seq", "align_max_seq", "tts_max_seq",
@@ -797,6 +834,33 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         if (rr.isMember("kv_type")) {
             target.restartRequired.kvType = RequireString(rr["kv_type"], "restart_required.kv_type", false, 32);
             if (presence) presence->kvType = true;
+        }
+        if (rr.isMember("llm_device_selector")) {
+            auto value = RequireString(rr["llm_device_selector"], "restart_required.llm_device_selector", true, 256);
+            if (!IsValidDeviceSelector(value)) {
+                InvalidParam("restart_required.llm_device_selector",
+                             "llm_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+            }
+            target.restartRequired.llmDeviceSelector = std::move(value);
+            if (presence) presence->llmDeviceSelector = true;
+        }
+        if (rr.isMember("media_device_selector")) {
+            auto value = RequireString(rr["media_device_selector"], "restart_required.media_device_selector", true, 256);
+            if (!IsValidDeviceSelector(value)) {
+                InvalidParam("restart_required.media_device_selector",
+                             "media_device_selector must be empty or a ONEAPI_DEVICE_SELECTOR value without whitespace");
+            }
+            target.restartRequired.mediaDeviceSelector = std::move(value);
+            if (presence) presence->mediaDeviceSelector = true;
+        }
+        if (rr.isMember("process_priority")) {
+            auto value = RequireString(rr["process_priority"], "restart_required.process_priority", false, 32);
+            if (!IsValidProcessPriority(value)) {
+                InvalidParam("restart_required.process_priority",
+                             "process_priority must be normal, above_normal or high");
+            }
+            target.restartRequired.processPriority = std::move(value);
+            if (presence) presence->processPriority = true;
         }
         if (rr.isMember("host")) {
             target.restartRequired.host = RequireString(rr["host"], "restart_required.host", false, 256);
@@ -860,7 +924,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (rr.isMember("context")) {
             target.restartRequired.context = static_cast<uint32_t>(
-                RequireUnsignedRange(rr["context"], "restart_required.context", 32, 262144));
+                RequireUnsignedRange(rr["context"], "restart_required.context", 32, 1048576));
             if (presence) presence->context = true;
         }
         if (rr.isMember("prefill_chunk_size")) {
@@ -877,6 +941,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             target.restartRequired.decodeBatchSize = static_cast<uint32_t>(
                 RequireUnsignedRange(rr["decode_batch_size"], "restart_required.decode_batch_size", 1, 4));
             if (presence) presence->decodeBatchSize = true;
+        } else if (target.restartRequired.decodeBatchSize > target.restartRequired.sessions) {
+            target.restartRequired.decodeBatchSize = target.restartRequired.sessions;
         }
         if (rr.isMember("reuse_sessions")) {
             target.restartRequired.reuseSessions = RequireBool(rr["reuse_sessions"], "restart_required.reuse_sessions");
@@ -888,7 +954,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (rr.isMember("mtp_max_context")) {
             target.restartRequired.mtpMaxContext = static_cast<uint32_t>(
-                RequireUnsignedRange(rr["mtp_max_context"], "restart_required.mtp_max_context", 2, 262144));
+                RequireUnsignedRange(rr["mtp_max_context"], "restart_required.mtp_max_context", 2, 1048576));
             if (presence) presence->mtpMaxContext = true;
         }
         if (rr.isMember("warmup")) {
@@ -1023,6 +1089,9 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["model"] = config.model;
     value["backend"] = config.backend;
     value["kv_type"] = config.kvType;
+    value["llm_device_selector"] = config.llmDeviceSelector;
+    value["media_device_selector"] = config.mediaDeviceSelector;
+    value["process_priority"] = config.processPriority;
     value["host"] = config.host;
     value["port"] = Json::UInt(config.port);
     value["cors_origin"] = config.corsOrigin;
@@ -1133,6 +1202,9 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.model = options.modelDirectory.u8string();
     config.backend = options.configuredBackend;
     config.kvType = options.configuredKvType;
+    config.llmDeviceSelector = options.llmDeviceSelector;
+    config.mediaDeviceSelector = options.mediaDeviceSelector;
+    config.processPriority = options.processPriority;
     config.host = options.host;
     config.port = options.port;
     config.corsOrigin = options.corsOrigin;
@@ -1176,8 +1248,9 @@ size_t EffectiveMaxBodyBytes(uint64_t configured, uint32_t maxContextTokens) noe
         return static_cast<size_t>(clamped);
     }
     // Auto scale: ~64 bytes/token accommodates multi-turn agent tool schemas,
-    // JSON escaping, and UTF-8 prompt overhead across 4K..256K contexts
-    // (4K..32K -> 2 MiB, 64K -> 4 MiB, 128K -> 8 MiB, 256K -> 16 MiB).
+    // JSON escaping, and UTF-8 prompt overhead across 4K..1M contexts
+    // (4K..32K -> 2 MiB, 64K -> 4 MiB, 128K -> 8 MiB, 256K -> 16 MiB,
+    // 512K and above saturate at the 32 MiB cap).
     const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, maxContextTokens)) * 64ULL;
     const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinBodyBytes, kMaxBodyBytes);
     return static_cast<size_t>(clamped);
@@ -1189,7 +1262,7 @@ size_t EffectiveMaxOutputBytes(uint64_t configured, uint32_t effectiveMaxNewToke
         return static_cast<size_t>(clamped);
     }
     // Auto scale: ~256 bytes/token accommodates full OpenAI SSE JSON envelopes
-    // (~220 B/token) plus UTF-8 and JSON escaping overhead across 4K..256K outputs.
+    // (~220 B/token) plus UTF-8 and JSON escaping overhead across 4K..1M outputs.
     const uint64_t estimated = static_cast<uint64_t>(std::max<uint32_t>(1, effectiveMaxNewTokens)) * 256ULL;
     const uint64_t clamped = std::clamp<uint64_t>(estimated, kDefaultAutoMinOutputBytes, kMaxOutputBytes);
     return static_cast<size_t>(clamped);
@@ -1303,6 +1376,12 @@ constexpr CliOptionDef kCliOptions[] = {
      "Max sequence length for TTS worker, 32..262144 (4096)"},
     {"--kv-type", {}, CliArgKind::Required, "--kv-type TYPE",
      "auto (default), bf16, or int8 (qwen4exp_nf4 only)"},
+    {"--llm-device-selector", {}, CliArgKind::Required, "--llm-device-selector VALUE",
+     "ONEAPI_DEVICE_SELECTOR for the LLM worker process only (e.g. level_zero:0; empty = inherit)"},
+    {"--media-device-selector", {}, CliArgKind::Required, "--media-device-selector VALUE",
+     "ONEAPI_DEVICE_SELECTOR for ASR/align/TTS/YOLO worker processes only (e.g. level_zero:1; empty = inherit)"},
+    {"--process-priority", {}, CliArgKind::Required, "--process-priority LEVEL",
+     "Scheduling priority for server and child workers: normal (default), above_normal, high (or AILA_SERVER_PRIORITY env)"},
     {"--host", {}, CliArgKind::Required, "--host ADDR",
      "Listen address (127.0.0.1)"},
     {"--port", {}, CliArgKind::Required, "--port N",
@@ -1336,13 +1415,13 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--no-warmup", {}, CliArgKind::None, "--no-warmup",
      "Skip worker init warmup during startup"},
     {"--context", {}, CliArgKind::Required, "--context N",
-     "Session context capacity, 32..262144 (4096)"},
+     "Session context capacity, 32..1048576 (4096)"},
     {"--prefill-chunk-size", {}, CliArgKind::Required, "--prefill-chunk-size N",
      "Prefill tokens per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)"},
     {"--mtp", "--no-mtp", CliArgKind::None, "--mtp / --no-mtp",
      "Enable or disable speculative MTP decoding (or --mtp=auto|on|off) (auto)"},
     {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
-     "Maximum context tracked by MTP, 2..262144 (262144)"},
+     "Maximum context tracked by MTP, 2..1048576 (262144)"},
     {"--cpu-threads", {}, CliArgKind::Required, "--cpu-threads N",
      "Qwen4Exp CPU cold-expert thread limit, 1..18 (clamp(cores/2, 1, 8))"},
     {"--ple-host-ram", "--no-ple-host-ram", CliArgKind::None, "--ple-host-ram / --no-ple-host-ram",
@@ -1358,9 +1437,9 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
      "Concurrent request slots, 1..4 (4)"},
     {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
-     "Compatible decode rows, 1..4 and <= sessions (1)"},
+     "Compatible decode rows, 1..4 and <= sessions (4)"},
     {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
-     "Per-request generation limit, 0/auto (= context - 1) or 1..262144 (auto)"},
+     "Per-request generation limit, 0/auto (= context - 1) or 1..1048576 (auto)"},
     {"--default-temperature", {}, CliArgKind::Required, "--default-temperature N",
      "Default temperature when omitted, 0..2 (0.6)"},
     {"--max-body-bytes", {}, CliArgKind::Required, "--max-body-bytes N",
@@ -1738,6 +1817,24 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--kv-type") {
             options.configuredKvType = std::string(value);
             result.cliProvided.kvType = true;
+        } else if (name == "--llm-device-selector") {
+            if (!IsValidDeviceSelector(value)) {
+                throw std::invalid_argument("Invalid --llm-device-selector (expected a ONEAPI_DEVICE_SELECTOR value without whitespace)");
+            }
+            options.llmDeviceSelector = std::string(value);
+            result.cliProvided.llmDeviceSelector = true;
+        } else if (name == "--media-device-selector") {
+            if (!IsValidDeviceSelector(value)) {
+                throw std::invalid_argument("Invalid --media-device-selector (expected a ONEAPI_DEVICE_SELECTOR value without whitespace)");
+            }
+            options.mediaDeviceSelector = std::string(value);
+            result.cliProvided.mediaDeviceSelector = true;
+        } else if (name == "--process-priority") {
+            if (!IsValidProcessPriority(value)) {
+                throw std::invalid_argument("--process-priority must be normal, above_normal or high");
+            }
+            options.processPriority = std::string(value);
+            result.cliProvided.processPriority = true;
         } else if (name == "--model-id") {
             if (!IsValidModelId(value)) {
                 throw std::invalid_argument("--model-id must contain 1..128 ASCII model-name characters");
@@ -1752,13 +1849,13 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.port = static_cast<uint16_t>(ParseCliUnsigned(value, 1, 65535, name));
             result.cliProvided.port = true;
         } else if (name == "--context") {
-            options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 262144, name));
+            options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 1048576, name));
             result.cliProvided.context = true;
         } else if (name == "--prefill-chunk-size") {
             options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
             result.cliProvided.prefillChunkSize = true;
         } else if (name == "--mtp-max-context") {
-            options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 262144, name));
+            options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 1048576, name));
             result.cliProvided.mtpMaxContext = true;
         } else if (name == "--cpu-threads") {
             const uint64_t threads = ParseCliUnsigned(value, 1, 18, name);
@@ -1942,6 +2039,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             }
             if (!cliProvided.backend && filePresence.backend) options.configuredBackend = fileConfig.restartRequired.backend;
             if (!cliProvided.kvType && filePresence.kvType) options.configuredKvType = fileConfig.restartRequired.kvType;
+            if (!cliProvided.llmDeviceSelector && filePresence.llmDeviceSelector && !fileConfig.restartRequired.llmDeviceSelector.empty()) options.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
+            if (!cliProvided.mediaDeviceSelector && filePresence.mediaDeviceSelector && !fileConfig.restartRequired.mediaDeviceSelector.empty()) options.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
+            if (!cliProvided.processPriority && filePresence.processPriority) options.processPriority = fileConfig.restartRequired.processPriority;
             if (!cliProvided.host && filePresence.host) options.host = fileConfig.restartRequired.host;
             if (!cliProvided.port && filePresence.port) options.port = fileConfig.restartRequired.port;
             if (!cliProvided.corsOrigin && filePresence.corsOrigin) options.corsOrigin = fileConfig.restartRequired.corsOrigin;
@@ -1998,6 +2098,17 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         }
     }
 
+    if (!cliProvided.processPriority && !filePresence.processPriority) {
+        if (const auto envPriority = ReadProcessEnvUtf8("AILA_SERVER_PRIORITY"); envPriority && !envPriority->empty()) {
+            if (!IsValidProcessPriority(*envPriority)) {
+                throw std::invalid_argument("Invalid AILA_SERVER_PRIORITY (expected normal, above_normal or high)");
+            }
+            options.processPriority = *envPriority;
+        }
+    }
+    if (!IsValidProcessPriority(options.processPriority)) {
+        throw std::invalid_argument("--process-priority must be normal, above_normal or high");
+    }
     if (!IsValidHost(options.host)) {
         throw std::invalid_argument("Invalid --host");
     }
@@ -2013,14 +2124,18 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidTemperature(options.defaultTemperature)) {
         throw std::invalid_argument("Invalid --default-temperature");
     }
-    if (options.contextTokens < 32 || options.contextTokens > 262144) {
-        throw std::invalid_argument("--context must be in 32..262144");
+    if (options.contextTokens < 32 || options.contextTokens > 1048576) {
+        throw std::invalid_argument("--context must be in 32..1048576");
     }
     if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
         throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
     }
     if (options.maxSessions < 1 || options.maxSessions > 4) {
         throw std::invalid_argument("--sessions must be in 1..4");
+    }
+    if (!cliProvided.decodeBatchSize && !filePresence.decodeBatchSize &&
+        options.maxDecodeBatchSize > options.maxSessions) {
+        options.maxDecodeBatchSize = options.maxSessions;
     }
     if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 4 ||
         options.maxDecodeBatchSize > options.maxSessions) {
@@ -2029,8 +2144,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidMtpMode(options.mtp)) {
         throw std::invalid_argument("--mtp must be auto, on or off");
     }
-    if (options.mtpMaxContext < 2 || options.mtpMaxContext > 262144) {
-        throw std::invalid_argument("--mtp-max-context must be in 2..262144");
+    if (options.mtpMaxContext < 2 || options.mtpMaxContext > 1048576) {
+        throw std::invalid_argument("--mtp-max-context must be in 2..1048576");
     }
     if (!IsValidMemorySampleMs(static_cast<uint64_t>(options.memorySampleInterval.count()))) {
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
@@ -2152,6 +2267,28 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.kvType == "int8" && options.backend != "qwen4exp_nf4") {
         throw std::invalid_argument("--kv-type int8 is only supported by qwen4exp_nf4");
     }
+    // Under multi-session concurrency on 16GB A770, keeping full >=16K QSA KV caches
+    // GPU-resident across 2..4 sessions (~488 MB/session) exhausts DXGI headroom and
+    // triggers WDDM paging. Auto-enable QSA KV streaming (~165 MB/session) unless
+    // explicitly configured by the user.
+    if (options.backend == "qwen4exp_nf4" && options.maxSessions > 1 && options.contextTokens >= 16384) {
+        const bool hasKvStream = (options.env.find("AILA_Q4E_KV_STREAM") != options.env.end()) ||
+                                 ReadProcessEnvUtf8("AILA_Q4E_KV_STREAM").has_value();
+        if (!hasKvStream) {
+            _putenv_s("AILA_Q4E_KV_STREAM", "1");
+            const bool hasResident = (options.env.find("AILA_Q4E_KV_RESIDENT_TOKENS") != options.env.end()) ||
+                                     ReadProcessEnvUtf8("AILA_Q4E_KV_RESIDENT_TOKENS").has_value();
+            if (!hasResident) {
+                _putenv_s("AILA_Q4E_KV_RESIDENT_TOKENS", "8208");
+            }
+            DefaultServerLog().Info(
+                "server",
+                "[Q4E Concurrency] Auto-enabled QSA KV streaming (resident=8208 tokens) for sessions=" +
+                    std::to_string(options.maxSessions) + " context=" +
+                    std::to_string(options.contextTokens) +
+                    " (override with AILA_Q4E_KV_STREAM=0)");
+        }
+    }
 
     if (options.mtp == "on") {
         _putenv_s("AILA_Q4E_SERVER_MTP", "1");
@@ -2165,7 +2302,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         uint64_t parsedCtx = 0;
         const std::string_view sv(*envMtpCtx);
         const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), parsedCtx);
-        if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 262144) {
+        if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() && parsedCtx >= 2 && parsedCtx <= 1048576) {
             options.mtpMaxContext = static_cast<uint32_t>(parsedCtx);
         }
     }
@@ -2177,6 +2314,19 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             dfModel = *envDf;
         }
         if (!dfModel.empty()) {
+            std::error_code dfEc;
+            const auto dfRaw = std::filesystem::u8path(dfModel);
+            const auto dfAbs = std::filesystem::absolute(dfRaw, dfEc);
+            const auto dfNorm = (dfEc ? dfRaw : dfAbs).lexically_normal();
+            if (!std::filesystem::is_directory(dfNorm, dfEc)) {
+                throw std::invalid_argument("DFlash 2 model directory does not exist: " + dfNorm.u8string());
+            }
+            dfModel = dfNorm.u8string();
+            // Worker launches with cwd=runtimeDirectory, and ApplyStartupEnvOverrides already
+            // published the raw value into the process environment above. Update both options.env
+            // and the process environment so AilaWorker always receives the absolute UTF-8 path.
+            options.env["AILA_DFLASH2_MODEL"] = dfModel;
+            (void)SetProcessEnvUtf8("AILA_DFLASH2_MODEL", dfModel);
             std::string dfQuant = "nf4";
             if (const auto it = options.env.find("AILA_DFLASH2_QUANT"); it != options.env.end() && !it->second.empty()) {
                 dfQuant = it->second;
@@ -2201,8 +2351,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (!hasReserveEnv) {
                 const bool isBf16 = (dfQuant == "bf16" || dfQuant == "BF16" || dfQuant == "q0" || dfQuant == "Q0");
                 const char* reserve = isBf16
-                    ? (gpuCodebooks ? "2450" : "2150")
-                    : (gpuCodebooks ? "2090" : "1790");
+                    ? (gpuCodebooks ? "2100" : "1800")
+                    : (gpuCodebooks ? "1620" : "1320");
                 _putenv_s("AILA_Q4E_VRAM_RESERVE_MB", reserve);
             }
         }
@@ -2320,6 +2470,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         if (filePresence.ttsMaxSeq) saved.restartRequired.ttsMaxSeq = fileConfig.restartRequired.ttsMaxSeq;
         if (filePresence.backend) saved.restartRequired.backend = fileConfig.restartRequired.backend;
         if (filePresence.kvType) saved.restartRequired.kvType = fileConfig.restartRequired.kvType;
+        if (filePresence.llmDeviceSelector) saved.restartRequired.llmDeviceSelector = fileConfig.restartRequired.llmDeviceSelector;
+        if (filePresence.mediaDeviceSelector) saved.restartRequired.mediaDeviceSelector = fileConfig.restartRequired.mediaDeviceSelector;
+        if (filePresence.processPriority) saved.restartRequired.processPriority = fileConfig.restartRequired.processPriority;
         if (filePresence.host) saved.restartRequired.host = fileConfig.restartRequired.host;
         if (filePresence.port) saved.restartRequired.port = fileConfig.restartRequired.port;
         if (filePresence.corsOrigin) saved.restartRequired.corsOrigin = fileConfig.restartRequired.corsOrigin;
@@ -2449,5 +2602,39 @@ std::vector<std::string> CaptureEnvironmentBlock() {
 }
 
 #endif
+
+bool ApplyServerProcessPriority(std::string_view priority, std::string* warning) {
+    if (!IsValidProcessPriority(priority)) {
+        if (warning) *warning = "Invalid process priority level: " + std::string(priority);
+        return false;
+    }
+#ifdef _WIN32
+    DWORD cls = NORMAL_PRIORITY_CLASS;
+    if (priority == "above_normal") cls = ABOVE_NORMAL_PRIORITY_CLASS;
+    else if (priority == "high") cls = HIGH_PRIORITY_CLASS;
+    if (priority == "normal" && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS) {
+        return true;
+    }
+    if (!SetPriorityClass(GetCurrentProcess(), cls)) {
+        if (warning) {
+            *warning = "SetPriorityClass(" + std::string(priority) + ") failed (error=" +
+                std::to_string(GetLastError()) + ")";
+        }
+        return false;
+    }
+    return true;
+#else
+    if (priority == "normal") return true;
+    const int niceness = (priority == "high") ? -10 : -5;
+    errno = 0;
+    if (::setpriority(PRIO_PROCESS, 0, niceness) != 0) {
+        if (warning) {
+            *warning = "setpriority(" + std::to_string(niceness) + ") failed: " + std::strerror(errno);
+        }
+        return false;
+    }
+    return true;
+#endif
+}
 
 } // namespace aila::server

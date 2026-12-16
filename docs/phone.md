@@ -2,14 +2,14 @@
 
 NF4 模式下，手机、电脑和网页共用同一个 OpenAI 兼容 API。服务端开机自动加载模型，保持电脑开机、联网和唤醒即可。远程设备需要能通过 [Tailscale 私有网络](https://tailscale.com/docs/how-to/quickstart)访问它。无需 SSH 登录或切换服务模式。
 
-GSQ 3.25 启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用下面的手机地址、密钥和模型 ID。GSQ 窗口为 256K，切换后可用 `bash serina.sh gsq-status` 核对。
+NF4 和 GSQ 3.25 共用一个网关。启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用下面的手机地址、密钥和模型 ID。两者默认窗口均为 256K，切换后可用 `bash serina.sh gsq-status` 核对。
 
 ## 接口
 
 - Base URL 为 `http://SERVER_TAILSCALE_IP:8787/v1`，模型 ID 为 `serina`。若更换 Tailscale 地址，请用新地址替换 IP。
 - 服务端本机也可访问 `http://127.0.0.1:8787/v1`。两个地址共用一份模型、一个推理槽位和同一密钥。
 - 新设备需要密钥时，在项目目录执行 `bash serina.sh api-key`，私下复制整行。密钥保存在 `.local/api/key`，权限为 600，已排除在版本控制之外。不要把密钥放进网址或聊天记录。
-- 服务由 systemd 管理。首次加载一般需要十几秒。若启动时未分配 Tailscale IPv4，先开放本机访问，检测到私网地址后 NF4 会自动重载，GSQ 会添加监听并保留模型和缓存。详见[服务维护](../README.md#服务维护)。
+- 服务由 systemd 管理。首次加载一般需要十几秒。若启动时未分配 Tailscale IPv4，先开放本机访问，检测到私网地址后 网关会自动添加监听，保留已加载的模型和缓存。详见[服务维护](../README.md#服务维护)。
 
 ## 手机端
 
@@ -24,7 +24,7 @@ GSQ 3.25 启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用�
 | Base URL | `http://SERVER_TAILSCALE_IP:8787/v1`，各设备共用 |
 | API Key | 复制 `api-key` 输出的整行密钥，输入框里不加 Bearer 前缀 |
 | 模型 ID | `serina` |
-| 上下文长度 | GSQ 256K（262144），NF4 默认 128K（131072） |
+| 上下文长度 | 256K（262144） |
 | 最大输出 | 可省略或按上方窗口填写，实际按本轮剩余空间分配 |
 | 输入类型 | 文本 |
 | 思考 | 可打开并勾选 low、high、xhigh，在对话里选择档位或不思考 |
@@ -34,11 +34,13 @@ GSQ 3.25 启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用�
 
 ### 长对话超时
 
-在 `gsq-fast` 下，首次处理长文或一大批搜索结果可能需要几分钟。建议保持流式响应。若读入期间断线，直接重试同一条消息能让服务复用已处理的输入块。先插入另一段对话或改动开头的指令可能导致重算。出现 429 时，等上一条请求结束后再试。首字时间和缓存命中示例见[长文测试](Qwen4Exp_A770.md#grouped-prompt-measurements-on-the-80k-build)。
+在 NF4 和 `gsq-fast` 下，首次处理长文或一大批搜索结果可能需要几分钟。建议保持流式响应。NF4 在等待期间约每 10 秒发送一次 SSE 保活注释。若客户端有总耗时限制，保活消息无法延长总时限。接近满窗的对话建议将总超时调至 10 分钟。
 
-## GSQ 原生工具和搜索
+若读入期间断线，请保留原历史、工具定义和同一个用户标识，原样重试。可从最近完成的缓存块继续处理。本机对 47,856 词元请求在第 6 秒断开后，重试复用了 16,384 个词元，用 16.31 秒完成。先插入另一段对话或改动开头的指令可能导致重算。出现 429 时，等上一条请求结束后再试。首字时间和缓存命中示例见[NF4 服务实测](Qwen4Exp_A770.md#serina-nf4-service-on-the-a770)和[GSQ 长文实测](Qwen4Exp_A770.md#grouped-prompt-measurements-on-the-80k-build)。
 
-使用 `gsq-fast` 或 `gsq-arc` 时，原有的模型配置可以继续用。直接发送 `联网搜索：Intel Arc A770 16GB 官方规格` 或 `/search Intel Arc A770 16GB` 即可让 Serina 搜索并在回答后附上来源链接，无需添加插件。请勿在搜索词中放入密钥或私人信息。搜索词会交给 Yahoo，失败时尝试 Yandex。
+## NF4 和原生 GSQ 的工具与搜索
+
+使用 NF4、`gsq-fast` 或 `gsq-arc` 时，原有的模型配置可以继续用。直接发送 `联网搜索：Intel Arc A770 16GB 官方规格` 或 `/search Intel Arc A770 16GB` 即可让 Serina 搜索并在回答后附上来源链接，无需添加插件。请勿在搜索词中放入密钥或私人信息。搜索词会交给 Yahoo，失败时尝试 Yandex。
 
 客户端已有工具时，开启模型的工具调用功能即可。客户端负责执行获准的工具并回传结果。如果还要让模型自行选择何时用 Serina 搜索，可以在支持 MCP 的客户端新增一个服务器。[DSH Go 新版](https://github.com/ccch1mneyyy/dsh-Go/releases)的入口在「插件 → 连接器与 MCP」。
 
@@ -70,11 +72,15 @@ curl.exe --noproxy "*" --connect-timeout 5 -i http://SERVER_TAILSCALE_IP:8787/v1
 
 若之前手动设置了 4096，请在客户端调整最大输出。DSH Go 的默认最大输出为 32K，留空可能仍会使用这个值。
 
-128K 是总窗口。系统提示、工具、聊天模板、历史、当前输入合计占用 100K 时，本轮思考和正文最多共用 28K。模型答完会提前结束。调高最大输出不会强制写满，长回答会延长显卡运行时间。默认速度仍约为每秒 60 个词元。
+默认总窗口为 256K。系统提示、工具、聊天模板、历史、当前输入合计占用 100K 时，本轮思考和正文最多共用 156K。模型答完会提前结束。调高最大输出不会强制写满，长回答会延长显卡运行时间。默认速度仍约为每秒 60 个词元。
 
 直接调用 API 时，省略 `max_tokens` 和 `max_completion_tokens` 就能使用剩余空间。两者最多传一个，取值为 1 到当前上下文长度之间的整数。服务端会取请求值和实际剩余空间中的较小值。输入已占满窗口时需缩短历史或新开对话。看到 `finish_reason: "length"` 表示已用完本轮额度。
 
-## 本机 128K 验证
+## NF4 256K 实测
+
+同一张 A770 在 260,086 词元的合成文档里按顺序找回了三处验收码，首字用时 245.46 秒。追问复用了 260,085 个词元，首字用时 1.03 秒。保持流式响应并使用较长的请求超时。性能和机器占用见[实测说明](Qwen4Exp_A770.md#serina-nf4-service-on-the-a770)。
+
+## 早期 128K 测试
 
 2026-12-15，A770 16 GB，30.5 GiB 系统内存，单个 AilaWorker。接口报告 131,072 词元上下文。采用 INT8 KV 缓存，初始驻留 16,384 个词元，其余按需调入，单会话的主机 KV 缓存预算为 1,300 MiB。主模型仍是 Qwen4-35B-A3B BNB NF4。
 
@@ -105,12 +111,12 @@ curl.exe --noproxy "*" --connect-timeout 5 -i http://SERVER_TAILSCALE_IP:8787/v1
 - 超时先检查两端 Tailscale、电脑是否已唤醒、服务状态是否为 `active`，以及手机代理是否拦截私网地址。仍超时再查 Tailscale 访问策略和主机防火墙的 tailscale0 入站规则。无需做路由器端口转发。
 - 401 表示密钥缺失或不一致，503 常见于加载期间。404 时检查是否选择了 OpenAI 协议，是否重复添加 `/v1` 或手填了完整聊天路径。若服务提示超出上下文或生成限制，检查手机的上下文与最大输出是否超过服务端窗口，以及历史是否已占满空间。
 - 这是 Tailscale 私网内的 HTTP 服务，未配置公网 HTTPS。若客户端强制要求 HTTPS，需另配私网 HTTPS 入口。不要将此 HTTP 端口公开映射出去。
-- 同时只开放一个推理槽位。长文、后台标题生成和其他任务可能相互排队。系统提示、工具描述、历史、当前输入和本轮输出共用上下文预算。若客户端支持设置超时，长文可设为 5 分钟。
+- 同时只开放一个推理槽位。长文、后台标题生成和其他任务可能遇到 429，请稍后再试。系统提示、工具描述、历史、当前输入和本轮输出共用上下文预算。
 
 ## 本机验证和重建
 
-运行 `bash serina.sh api-test` 测试鉴权、模型列表、普通聊天、多轮追问和流式输出。可选的 `python3 -I tools/check-long.py` 需要 128K 配置，会提交较长的合成文本并计时。
+运行 `bash serina.sh api-test` 测试鉴权、模型列表、普通聊天、多轮追问和流式输出。`python3 -I tools/check-long.py` 验证至约 125K 输入。`python3 -I tools/check-long.py --256k` 使用约 260,000 词元的模拟库存记录核对三处验收码和一次追问。请在服务空闲时执行。
 
 新环境中先按[项目说明](../README.md#从头部署-nf4)构建主程序并准备同一批权重。`bash serina.sh api-build` 从当前仓库直接构建 AilaWorker 和 AilaServer 并运行服务端测试。然后执行一次 `bash serina.sh api` 安装和启用用户服务。重建已在运行的程序后，用 `systemctl --user restart serina-api` 切换到新版本。详见 [Aila Linux 上游说明](https://github.com/Blackwood416/Aila/blob/0.4.1/docs/Linux-chat-server.md)。
 
-API 默认单会话、MTP、8 个 CPU 专家线程、4096 词元输入分块、约 60 词元/秒。可通过 `systemctl --user edit serina-api` 在 `[Service]` 下设置 `Environment=SERINA_API_CONTEXT=65536` 等持久参数，支持 32768、65536 和 131072。重启服务后同步调整客户端的上下文和最大输出。WebUI 与管理路由已禁用，模型、聊天和诊断接口均要求密钥。
+NF4 API 默认单会话、常规逐词生成、8 个 CPU 专家线程、8192 词元输入分块、约 60 词元/秒。可通过 `systemctl --user edit serina-api` 在 `[Service]` 下设置 `Environment=SERINA_API_CONTEXT=65536` 等持久参数，支持 32768、65536、131072 和 262144。重启服务后同步调整客户端的上下文和最大输出。WebUI 与管理路由已禁用，模型、聊天和 MCP 接口均要求密钥。

@@ -1,15 +1,15 @@
 # Project Serina
 
-Serina 在 NixOS 上使用 Intel Arc A770。本机 API 使用 Qwen4-35B-A3B GSQ-RCO 3.25 位 GGUF，单会话 256K。原生高速模式通过 Aila 和 Aurex 在显卡上常驻 40 层专家权重，也可选择原生低显存模式或 llama.cpp Vulkan。另一套可选后端使用 [BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)、[Aila 0.4.1](https://github.com/Blackwood416/Aila/releases/tag/0.4.1) 和 Aurex。本机已经启用常驻 API，开机自动加载模型。退出 SSH 或关闭终端不影响服务。
+Serina 在 NixOS 上用一张 Intel Arc A770 运行 [Qwen4-35B-A3B BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)。常驻 API 默认单会话 256K，日常生成限速每秒 60 词元。手机和电脑共用同一份模型，支持流式对话、工具调用、可选联网搜索和 MCP。服务随系统启动，退出 SSH 不影响使用。3.25 位 GSQ 仍可切换使用。
 
 ## 本地开发
 
-本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
+本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，已合入 [Aila main 的 817fafa](https://github.com/Blackwood416/Aila/commit/817fafa58c7feac73671d76973d070b61b019bdb)，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
 
 原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 以 `2bf313b` 为基线，构建时自动应用[本地 IQ 算子补丁](tools/aurex/iq.patch)。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
 
 ```bash
-git diff --stat 0.4.1..HEAD
+git diff --stat upstream/main..HEAD
 bash serina.sh build
 bash serina.sh test-cpu
 bash serina.sh api-build
@@ -50,22 +50,24 @@ bash serina.sh gsq-status
 bash serina.sh gsq-enable  # 切回 Vulkan，后端标识 gsq325
 ```
 
-原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。高速模式用更多显存换取更高的生成速度。高速模式在 GPU 上保留前 80K 词元的注意力缓存，默认每批最多读入 256 个词元。可用 `bash serina.sh xmx-on` 试用最多 1,024 个词元的长提示混合精度加速，可能改变长文回答。`bash serina.sh xmx-off` 恢复原精度。超过 80K 后转入主机内存，速度会下降。首次读取长文可能超过一分钟。追问或在读入期间断线重试时，客户端仍需提交完整对话，服务会复用匹配的历史。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。原生 GSQ 与 NF4 默认都按每秒 60 词元控制生成速度，思考与正文共用额度。以下 128K 配置和实测成绩对应 NF4。
+原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。高速模式用更多显存换取更高的生成速度。高速模式在 GPU 上保留前 80K 词元的注意力缓存，默认每批最多读入 256 个词元。可用 `bash serina.sh xmx-on` 试用最多 1,024 个词元的长提示混合精度加速，可能改变长文回答。`bash serina.sh xmx-off` 恢复原精度。超过 80K 后转入主机内存，速度会下降。首次读取长文可能超过一分钟。追问或在读入期间断线重试时，客户端仍需提交完整对话，服务会复用匹配的历史。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。原生 GSQ 与 NF4 默认都按每秒 60 词元控制生成速度，思考与正文共用额度。
 
 ## NF4 日常使用
 
-手机、桌面客户端和 Chatbox 网页版共用同一个 OpenAI 兼容接口。保持电脑开机、唤醒，远程设备接入同一 Tailscale 网络即可。已有客户端沿用旧密钥，不需要重复启动服务。
+在已运行的旧版服务上先执行 `bash serina.sh api-build` 和 `bash serina.sh api` 更新二进制和用户服务，再执行 `bash serina.sh nf4-enable` 切换到 NF4。用 `bash serina.sh gsq-status` 核对在线模型为 `qwen4exp_nf4`、窗口为 `262144`。
+
+手机和桌面客户端共用同一个 OpenAI 兼容接口。保持电脑开机、唤醒，远程设备接入同一 Tailscale 网络即可。已有客户端沿用旧密钥，不需要重复启动服务。
 
 | 设置 | 值 |
 | --- | --- |
 | Base URL | `http://SERVER_TAILSCALE_IP:8787/v1` |
 | 协议和模型 ID | OpenAI Chat Completions，`serina` |
-| 上下文 | 128K（131072 词元） |
-| 最大输出 | 可省略，或填 131072。每轮按实际剩余空间收缩 |
+| 上下文 | 256K（262144 词元） |
+| 最大输出 | 可省略，或填 262144。每轮按实际剩余空间收缩 |
 | 生成速度 | 目标每秒 60 词元 |
 | 本机备用地址 | `http://127.0.0.1:8787/v1` |
 
-新设备需要密钥时，在项目目录用 `bash serina.sh api-key` 私下查看。服务没有公网入口。详见[客户端设置和排查](docs/phone.md)、[单卡实测](docs/measurements.md)和[双卡选型](docs/dual-arc.md)。
+新设备需要密钥时，在项目目录用 `bash serina.sh api-key` 私下查看。服务没有公网入口。详见[客户端设置和排查](docs/phone.md)、[NF4 服务实测](docs/Qwen4Exp_A770.md#serina-nf4-service-on-the-a770)和[双卡选型](docs/dual-arc.md)。
 
 ## 服务维护
 
@@ -122,11 +124,11 @@ bash serina.sh api
 - `probe` 应列出 Level Zero A770。本机是 `0000:03:00.0`，设备选择器为 `level_zero:0`。如设备顺序发生变化，核对 `SERINA_PCI` 与 `ONEAPI_DEVICE_SELECTOR`。
 - `build` 读取本仓库源码并获取固定版本的 Aurex，针对 DG2 预编译，默认并行 3 个任务，`SERINA_JOBS` 可调整。`test` 构建并运行聊天解析、BNB NF4 线性层、Qwen4 GPU 算子三组测试。
 - `fetch` 从魔搭[固定修订](https://www.modelscope.cn/api/v1/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4/repo/files?Recursive=true&Revision=0bec574add582665cf9178a23bf3840136a170ad)下载 33 个权重分片及 11 个配套文件，共 33.68 GB。默认 8 路并发，支持 `SERINA_DOWNLOAD_JOBS`。中断后用同一命令续传 `.part`。另开终端执行 `bash serina.sh status` 可以查看进度和 10 秒速度估算。
-- 可选的 [DFlash 2](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) 辅助模型通过 `bash serina.sh fetch-draft` 获取。它占 790 MB，放在 `models/draft`。这台机器已经下载并通过校验。主模型仍使用内置多词预测。
+- 可选的 [DFlash 2](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) 辅助模型通过 `bash serina.sh fetch-draft` 获取。它占 790 MB，放在 `models/draft`。这台机器已经下载并通过校验。命令行默认使用内置多词预测，常驻 NF4 API 采用常规逐词生成。
 - 模型默认放在 `models/weights`。已有同版文件时，可先设置 `export SERINA_MODEL_DIR="/已有模型目录"`，跳过下载。`verify` 按 [SHA-256 清单](models/qwen4-nf4.sha256) 逐文件核对，若辅助模型已下载，会一并校验。成功时没有输出。启动时只核对所选模型文件长度。
 - `smoke` 的算术题应答 42。`check` 依次检查算术、中文提取、多轮记忆和长文本检索。预期依次为 63、周六和北厅、周三、KJ-7826。两者都要核对实际回答，进程退出码只反映运行状态。
 
-部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。NF4 默认同时监听本机回环和 `tailscale0` 的私网 IPv4 地址。GSQ 通过本机开关启用第二个地址。首次安装后不需要再登录电脑启动 API。
+部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。`api-build` 同时准备共享 Python 网关，NF4 无需安装 Vulkan 引擎或下载 GGUF。首次部署只监听本机。需要手机访问时，在项目目录执行 `touch .local/api/gsq-tailscale`。这个开关由所有后端共用，本机已启用。首次安装后不需要再登录电脑启动 API。
 
 ## 命令行参数
 
@@ -134,7 +136,8 @@ bash serina.sh api
 | --- | ---: | --- |
 | `SERINA_TPS` | 60 | 每秒目标生成词元数。0 取消限制。实际速度可能较低。此设置不限制硬件功率 |
 | `SERINA_ACCEL` | mtp | `mtp` 内置多词预测，`plain` 常规逐词生成，`dflash2` 用可选辅助模型 |
-| `SERINA_API_CONTEXT` | 131072 | 仅控制 NF4 API。可设为 32768、65536、131072、262144。256K 已验证参数与内存预算，未做满窗推理测试 |
+| `SERINA_API_CONTEXT` | 262144 | NF4 API 的总窗口，可设为 32768、65536、131072、262144 |
+| `SERINA_API_CHUNK` | 8192 | NF4 API 每批输入上限，可设为 1 到 8192 |
 | `SERINA_CONTEXT` | 4096 | 提示、历史和回答共用的上下文长度 |
 | `SERINA_CHUNK` | 4096 | 预填充最大分块 |
 | `SERINA_THREADS` | 8 | CPU 处理专家计算的线程上限 |

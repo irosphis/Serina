@@ -1,4 +1,5 @@
-"""Exercise 128K via local HTTP using generated records and three exact lookups."""
+"""Exercise 128K or 256K via local HTTP using generated records and three exact lookups."""
+import argparse
 import http.client
 import json
 import random
@@ -40,7 +41,10 @@ def query(groups, seed, followup=False):
     if r.status != 200:
         raise RuntimeError((r.status, r.read(360)))
     answer, usage, first, done = [], None, None, False
+    keepalives = 0
     for line in r:
+        if line.startswith(b":"):
+            keepalives += 1
         if not line.startswith(b"data:"):
             continue
         raw = line[5:].strip()
@@ -61,11 +65,24 @@ def query(groups, seed, followup=False):
     passed = text.strip() == str(seed) if followup else re.findall(r'[A-F][0-9]{5}', text) == codes
     print(json.dumps(dict(groups=groups, prompt=usage["prompt_tokens"], generated=usage["completion_tokens"],
                           ttft_s=round(first - start, 3), elapsed_s=round(time.monotonic() - start, 3),
-                          expected=seed if followup else codes, answer=text, matched=passed), ensure_ascii=False), flush=True)
+                          cached=usage.get("prompt_tokens_details", {}).get("cached_tokens", 0),
+                          keepalives=keepalives, expected=seed if followup else codes, answer=text, matched=passed), ensure_ascii=False), flush=True)
     return usage["prompt_tokens"], passed
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--256k", dest="full", action="store_true", help="Test close to 262144 tokens")
+    args = parser.parse_args()
+    if args.full:
+        # Calibrated for the pinned Qwen4 tokenizer. Reserve space for the follow-up.
+        big, ok = query(1628, 4687)
+        if not 256000 <= big < 262144:
+            raise SystemExit("实际输入长度不在预期范围内。")
+        follow_ok = query(1628, 4687, followup=True)[1]
+        if not (ok and follow_ok):
+            raise SystemExit("请检查 256K 输入的验收码或追问结果。")
+        raise SystemExit(0)
     n, small_ok = query(48, 2718)
     medium_n, medium_ok = query(round(48 * 32000 / n), 9204)
     large_groups = round(48 * 126000 / (n - 110))

@@ -706,8 +706,13 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     } else {
         consecutive_b1_decode_steps_ = 0;
     }
+    const bool is_prefill = !options.decode_verification && (options.prefill_remaining >= 0 || count > 1);
+    // A short checkpoint suffix is still prompt input. Keep it on the same
+    // expert arithmetic and cache update schedule as its unsplit prefix.
+    static const bool consistent_prefill = aila::env::read_flag("SERINA_PREFILL_GEMM", false);
+    const bool prefill_experts = count > 4 || (consistent_prefill && is_prefill && count > 1);
     ensure_runtime_buffers(ctx, count);
-    if (moe_compact_tile_ && count > 4) ctx.queue().memset(buf_.moe_compact_invalid.data(),0,sizeof(int));
+    if (moe_compact_tile_ && prefill_experts) ctx.queue().memset(buf_.moe_compact_invalid.data(),0,sizeof(int));
     StateSnapshot* interior = checkpoint_after > 0
         ? &ReserveSnapshot(session, start_pos + checkpoint_after) : nullptr;
     Bnb4BitLinear::PrefillDispatchStats prefill_stats_t0{};
@@ -903,7 +908,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
            kStageExperts, kStageShared, kStageHead, kStageCount };
     double stage_ms[kStageCount] = {};
     auto stage_t = prof_clock::now();
-    const bool is_prefill = !options.decode_verification && (options.prefill_remaining >= 0 || count > 1);
     if (!is_prefill && expert_executor_.cpu_overlap_enabled() &&
         ops::cpu::TilePoolPinningEnabled() && ops::cpu::PhysicalCoreCount() >= 6) {
         static thread_local bool s_host_pinned = false;
@@ -1363,7 +1367,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         stage(kStageRouter);
         if (adaptive_cache_.IsAllocated()) {
             const uint64_t misses_before_moe = static_cast<uint64_t>(adaptive_cache_.Stats().cache_misses);
-            if (count > 4) {
+            if (prefill_experts) {
                 RunAdaptivePrefill(ctx, L, s_fuse_shared, count);
             } else {
                 RunResidentDecode(ctx, L, s_fuse_shared, count, options.decode_verification);
@@ -1421,7 +1425,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
     bool run_adaptive_swap_now = false;
     int adaptive_max_swaps = 4;
-    const bool end_of_prefill = is_prefill && (options.need_logits || (options.prefill_remaining == 1 && options.next_prefill_count == 1)) && count > 4;
+    const bool end_of_prefill = is_prefill && prefill_experts &&
+        (options.need_logits || (options.prefill_remaining == 1 && options.next_prefill_count == 1));
     if (adaptive_cache_.IsAllocated() && cold_epoch_enabled_) {
         static const int s_adaptive_swap_freq = aila::env::read_int_raw("AILA_Q4E_ADAPTIVE_SWAP_FREQ", 8);
         static const int s_max_swaps = aila::env::read_int_raw("AILA_Q4E_MAX_SWAPS", 4);
@@ -1520,7 +1525,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     if (!options.decode_verification && !is_prefill && count > 1 && count <= 4) {
         CommitStreamedIndexerTail(ctx, session, start_pos, start_pos + count);
     }
-    if (moe_compact_tile_ && count > 4) {
+    if (moe_compact_tile_ && prefill_experts) {
         int invalid=0;ctx.memcpy_d2h(&invalid,buf_.moe_compact_invalid.data(),sizeof(invalid));
         if(invalid)throw std::runtime_error("Compact MoE Q36 contribution is nonfinite or exceeds 2^20; window not committed");
     }

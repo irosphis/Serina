@@ -1179,7 +1179,10 @@ void Bnb4BitLinear::forward(Context& ctx,
     // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
     // beats XMX GEMM for M <= 8; for M >= 9, fused ESIMD XMX NF4 GEMM takes over.
     constexpr int max_gemv_m = 8;
-    if (seq_len >= 2 && seq_len <= max_gemv_m &&
+    // Serina keeps short prefill tails on the same GEMM reduction as longer
+    // chunks. Single-token decode and explicit verification rows bypass this.
+    static const bool consistent_prefill = aila::env::read_flag("SERINA_PREFILL_GEMM", false);
+    if (!consistent_prefill && seq_len >= 2 && seq_len <= max_gemv_m &&
         can_use_packed_decode_fastpath(weight_, 1) &&
         weight_.quant_map && weight_.quant_map->valid()) {
         if (direct_io) {

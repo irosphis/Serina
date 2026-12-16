@@ -65,6 +65,7 @@ struct PreparedChat {
     bool includeUsage = false;
     bool parallelToolCalls = true;
     std::vector<int32_t> promptIds;
+    std::string promptCacheKey;
     std::vector<ChatVisionImage> images;
     std::vector<std::pair<size_t, size_t>> visionTokenSpans;
     std::vector<std::string> stopSequences;

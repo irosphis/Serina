@@ -64,10 +64,8 @@ def main():
     parser.add_argument("peer", nargs="?", type=ipaddress.IPv4Address, help="设备的 Tailscale IPv4")
     args = parser.parse_args()
     loopback_ok = check_api("127.0.0.1")
-    selector = Path(__file__).resolve().parents[1] / ".local/api/backend"
-    if (selector.exists() and selector.read_text().strip() in ("gsq325", "gsq-arc", "gsq-fast")
-            and not selector.with_name("gsq-tailscale").is_file()):
-        print("GSQ 的 Tailscale 入口未启用，当前只在本机提供 API。")
+    if not (Path(__file__).resolve().parents[1] / ".local/api/gsq-tailscale").is_file():
+        print("Tailscale 入口未启用，当前只在本机提供 API。")
         if loopback_ok:
             check_chatbox("127.0.0.1")
         return loopback_ok

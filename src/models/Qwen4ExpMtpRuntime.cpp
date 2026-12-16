@@ -221,11 +221,14 @@ std::unique_ptr<Qwen4ExpMtpRuntime::State> Qwen4ExpMtpRuntime::CreateState() {
     } catch (...) { try { ctx.synchronize(); } catch (...) {} throw; }
     return state;
 }
-void Qwen4ExpMtpRuntime::SuspendState(State& state) {
-    if (state.gpuSuspended) return;
+void Qwen4ExpMtpRuntime::SyncPendingL0() {
     WaitPendingL0Capture();
     WaitPendingL0Rollback();
     if (draft) draft->FlushAsyncL0Kv();
+}
+void Qwen4ExpMtpRuntime::SuspendState(State& state) {
+    if (state.gpuSuspended) return;
+    SyncPendingL0();
     state.syclQueueIdleAfterTail = false;
     if (state.lastHidden.valid() && state.length > 0) {
         state.suspendedLastHidden.resize(static_cast<size_t>(hcHidden_));
@@ -556,7 +559,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitL0CopyCapture(
     float* ckpt = checkpoint.data_as<float>();
     const bool valid_cl = cap.cl != nullptr &&
         cap.session_id == s.session_instance_id() &&
-        cap.session_gen == s.generation() &&
+        cap.session_gen == s.buffer_generation() &&
         cap.ckpt_ptr == ckpt &&
         cap.state_ptr0 == ptrs.linear_state[0] &&
         cap.ple_ptr == ptrs.ple_conv;
@@ -592,7 +595,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitL0CopyCapture(
             return false;
         }
         cap.session_id = s.session_instance_id();
-        cap.session_gen = s.generation();
+        cap.session_gen = s.buffer_generation();
         cap.ckpt_ptr = ckpt;
         cap.state_ptr0 = ptrs.linear_state[0];
         cap.ple_ptr = ptrs.ple_conv;
@@ -664,7 +667,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitL0Rollback(Qwen4ExpBnb4Backend::Session& s, in
     bf16* dummy_base = target.buf_.logits.data_as<bf16>();
     const bool valid_cache =
         rb.session_id == s.session_instance_id() &&
-        rb.session_gen == s.generation() &&
+        rb.session_gen == s.buffer_generation() &&
         rb.ckpt_ptr == ckpt &&
         rb.lin_in_ptr == linearInputs.data() &&
         rb.state_ptr0 == ptrs.linear_state[0] &&
@@ -695,7 +698,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitL0Rollback(Qwen4ExpBnb4Backend::Session& s, in
             return false;
         }
         rb.session_id = s.session_instance_id();
-        rb.session_gen = s.generation();
+        rb.session_gen = s.buffer_generation();
         rb.ckpt_ptr = ckpt;
         rb.lin_in_ptr = linearInputs.data();
         rb.state_ptr0 = ptrs.linear_state[0];

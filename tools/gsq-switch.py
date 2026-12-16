@@ -124,6 +124,10 @@ def health(target, smoke=False):
         target in GSQ and model.get("context_length") != 262144
     ):
         raise RuntimeError("Backend or context mismatch")
+    if target == "nf4":
+        context = model.get("context_length")
+        if context not in (32768, 65536, 131072, 262144) or model.get("max_completion_tokens") != context - 1:
+            raise RuntimeError("Unexpected NF4 window or completion limit")
     if target == "gsq-fast" and model.get("xmx_prefill", False) != (CONFIG / "gsq-xmx").is_file():
         raise RuntimeError("Unexpected XMX prefill mode")
     if smoke:
@@ -197,7 +201,7 @@ def restart_checked(original, target, apply, restore):
     apply()
     try:
         systemctl("restart")
-        health(target, smoke=target in GSQ)
+        health(target, smoke=True)
     except BaseException:
         print(f"切换未通过，恢复 {original}", flush=True)
         restore()

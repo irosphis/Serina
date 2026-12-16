@@ -281,10 +281,14 @@ public:
         int Capacity() const { return capacity_; }
         uint64_t session_instance_id() const { return session_instance_id_; }
         uint64_t generation() const { return generation_; }
+        uint64_t buffer_generation() const noexcept { return buffer_generation_; }
         uint64_t ple_ticket_epoch() const { return ple_ticket_epoch_; }
         void bump_generation() {
             ++generation_;
             InvalidatePleTickets();
+        }
+        void bump_buffer_generation() noexcept {
+            ++buffer_generation_;
         }
         void InvalidatePleTickets() noexcept { ++ple_ticket_epoch_; }
         // MTP rollback changes device/host history without creating a new
@@ -351,6 +355,7 @@ public:
         bool gpu_suspended_ = false;
         std::size_t cacheBytes_ = 0;
         uint64_t generation_ = 1;
+        uint64_t buffer_generation_ = 1;
         uint64_t ple_ticket_epoch_ = 1;
         int consecutive_no_miss_layers_ = 0;
 
@@ -370,6 +375,7 @@ public:
         std::vector<int> embeddingOverridePositions_;
         std::vector<sycl::ext::oneapi::bfloat16> embeddingOverrideValues_;
         int embeddingOverrideHiddenSize_ = 0;
+        std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
     };
 
     Qwen4ExpBnb4Backend();
@@ -406,9 +412,10 @@ public:
     void CommitStreamedIndexerTail(Context& ctx, Session& session, int prevLen, int committedLen);
 
     std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t maxSnapshots = 4);
-    // Qwen4Exp has no cross-session decode batch path; the Model session
-    // backend also excludes ForwardDecodeBatch at compile time.
-    bool SupportsDecodeBatch() const noexcept { return false; }
+    bool SupportsDecodeBatch() const noexcept { return true; }
+    Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
+                               const int* tokenIdsDevice,
+                               const int* hostTokenIds = nullptr);
     Tensor& Forward(Context& ctx, Session& session,
                     const int* tokenIdsDevice, int count,
                     const ForwardOptions& options = {});
@@ -780,8 +787,16 @@ private:
     bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
                             const ForwardOptions& options, int count = 1);
+    bool BuildL0BatchDecodePlan(Context& ctx, const std::vector<Session*>& sessions,
+                                uint32_t sparse_mask, size_t slot_idx);
+    bool TryForwardL0BatchDecode(Context& ctx, const std::vector<Session*>& sessions,
+                                 const int* tokenIdsDevice, const int* hostTokenIds);
+    void InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept;
+    static constexpr size_t kMaxBatchL0Plans = 8;
+    std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kMaxBatchL0Plans> l0_batch_decode_plans_;
+    uint64_t l0_batch_plan_tick_ = 0;
+    Tensor batchLogits_;
 
-    std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, 4> l0_decode_plans_;
     bool last_forward_was_l0_ = false;
     int consecutive_b1_decode_steps_ = 0;
     int last_l0_argmax_rows_ = 0;

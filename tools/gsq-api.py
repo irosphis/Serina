@@ -1,4 +1,4 @@
-"""Authenticated loopback and optional Tailscale API for the GSQ backends."""
+"""Authenticated loopback and optional Tailscale API for NF4 and GSQ."""
 
 import asyncio
 import hmac
@@ -13,7 +13,7 @@ import aiohttp
 from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from serve import loopback, private_address, report_ready
+from serve import NF4, loopback, nf4_worker, private_address, report_ready
 import gsq_native
 import gsq_search
 
@@ -219,7 +219,9 @@ def normalize(data):
 
 def gateway(client, key, native=None):
     public = PUBLIC
-    if native:
+    if isinstance(native, NF4):
+        public = dict(PUBLIC, data=[native.model])
+    elif native:
         public = dict(PUBLIC, data=[dict(PUBLIC["data"][0], backend=native.backend, xmx_prefill=native.xmx)])
 
     async def prepare(request, response):
@@ -263,6 +265,10 @@ def gateway(client, key, native=None):
         try:
             data = await request.json()
             params = normalize(data)
+            if isinstance(native, NF4):
+                for field in ("top_k", "repetition_penalty"):
+                    if data.get(field) is not None:
+                        params[field] = data[field]
             if native:
                 if data.get("web_search_options") is not None:
                     params["web_search_options"] = data["web_search_options"]
@@ -328,7 +334,7 @@ async def serve_sites(runner, stop, child):
     next_check = 0
     while not stop.is_set():
         if child.returncode is not None or (child.stdin is not None and child.stdin.is_closing()):
-            raise RuntimeError("GSQ worker stopped")
+            raise RuntimeError("Inference worker stopped")
         if loop.time() >= next_check:
             address = await asyncio.to_thread(private_address) if TAILSCALE.is_file() else None
             previous = host
@@ -352,30 +358,38 @@ async def serve_sites(runner, stop, child):
         await asyncio.sleep(0.5)
 
 
+async def run_gateway(key, stop, worker, child):
+    runner = web.AppRunner(
+        gateway(None, key, worker), access_log=None, handler_cancellation=True, shutdown_timeout=3
+    )
+    await runner.setup()
+    try:
+        await serve_sites(runner, stop, child)
+    finally:
+        await runner.cleanup()
+
+
 async def serve_native(key, stop, resident):
     xmx = resident and (ROOT / ".local/api/gsq-xmx").is_file()
     worker = await gsq_native.Worker.start(CONTEXT, resident, xmx=xmx)
     try:
-        runner = web.AppRunner(
-            gateway(None, key, worker), access_log=None, handler_cancellation=True, shutdown_timeout=3
-        )
-        await runner.setup()
-        try:
-            print(f"{worker.backend}, {CONTEXT} tokens, INT8 KV", flush=True)
-            await serve_sites(runner, stop, worker.child)
-        finally:
-            await runner.cleanup()
+        print(f"{worker.backend}, {CONTEXT} tokens, INT8 KV", flush=True)
+        await run_gateway(key, stop, worker, worker.child)
     finally:
         await worker.close()
 
 
-async def supervise(native=False, resident=False):
+async def supervise(native=False, resident=False, nf4=None):
     os.umask(0o077)
     key = os.environ.pop("AILA_SERVER_API_KEY").encode()
-    path = weights()
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    if nf4:
+        async with nf4_worker(nf4, stop) as (worker, child):
+            await run_gateway(key, stop, worker, child)
+        return
+    path = weights()
     if native:
         await serve_native(key, stop, resident)
         return
@@ -428,6 +442,8 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--check-arc"]:
         weights()
         gsq_native.check()
+    elif sys.argv[1:2] == ["--nf4"] and len(sys.argv) > 2:
+        asyncio.run(supervise(nf4=sys.argv[2:]))
     elif sys.argv[1:] == ["--arc-fast"]:
         asyncio.run(supervise(native=True, resident=True))
     elif sys.argv[1:] == ["--arc"]:

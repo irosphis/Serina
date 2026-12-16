@@ -27,7 +27,7 @@ StartLimitIntervalSec=0
 Type=notify
 WorkingDirectory=${PWD//%/%%}
 Environment="PATH=/run/current-system/sw/bin:%h/.local/bin:%h/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin"
-Environment=SERINA_TPS=60 SERINA_API_CONTEXT=131072
+Environment=SERINA_TPS=60
 ExecStart=/usr/bin/env bash ./serina.sh _api-serve
 TimeoutStartSec=180
 TimeoutStopSec=40

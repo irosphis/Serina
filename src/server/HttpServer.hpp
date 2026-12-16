@@ -35,6 +35,11 @@ struct ServerOptions {
     std::string kvType = "bf16";
     // Configured KV selection before "auto" resolution ("auto", "bf16", or "int8").
     std::string configuredKvType = "auto";
+    // Optional ONEAPI_DEVICE_SELECTOR values applied only while launching the
+    // corresponding worker process (empty = inherit process environment).
+    std::string llmDeviceSelector;
+    std::string mediaDeviceSelector;
+    std::string processPriority = "normal";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
     std::string corsOrigin = "*";
@@ -48,7 +53,7 @@ struct ServerOptions {
     int tuiRefreshMs = 250;
     std::string attachUrl;
     uint32_t maxSessions = 4;
-    uint32_t maxDecodeBatchSize = 1;
+    uint32_t maxDecodeBatchSize = 4;
     uint32_t contextTokens = 4096;
     uint32_t asrMaxSeq = 4096;
     uint32_t alignMaxSeq = 4096;

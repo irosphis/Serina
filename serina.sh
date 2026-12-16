@@ -38,7 +38,15 @@ token_rate() {
     [[ $SERINA_TPS =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'SERINA_TPS 应为 0 到 999 的整数'
 }
 
+nf4_defaults() {
+    export SERINA_PREFILL_GEMM="${SERINA_PREFILL_GEMM:-1}"
+    export SERINA_FIXED_EXPERTS="${SERINA_FIXED_EXPERTS:-1}"
+    export AILA_Q4E_HC_W8A16="${AILA_Q4E_HC_W8A16:-0}"
+    export AILA_Q4E_VRAM_RESERVE_MB="${AILA_Q4E_VRAM_RESERVE_MB:-1800}"
+}
+
 inference_defaults() {
+    nf4_defaults
     select_gpu
     exec 9>.local/gpu.lock
     flock -n 9 || fail '已有 Serina 进程占用 A770，请先关闭另一个聊天或 API 进程'
@@ -130,9 +138,11 @@ case "${1:-help}" in
     api-build)
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
         native_env
+        bash tools/gsq-env.sh --gateway-only
         arc bash /serina-src/tools/build-api.sh
         ;;
     test|test-cpu|test-native)
+        nf4_defaults
         [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
         if [[ $1 == test-native && ( ${2:-} == --with-dflash2 || -n ${SERINA_DRAFT_DIR:-} ) ]]; then
             # This optional real-model test must not share the card with the API.
@@ -251,15 +261,17 @@ case "${1:-help}" in
         [[ -x $envbin && -x .local/${native}http/AilaServer && -x .local/${native}build/AilaWorker ]] || fail '请先运行 bash serina.sh api-build'
         inference_defaults
         api_secret
-        context=${SERINA_API_CONTEXT:-131072}
+        [[ -x .local/gsq-python/bin/python3 ]] || fail '请先运行 bash serina.sh api-build 安装网关'
+        context=${SERINA_API_CONTEXT:-262144}
         [[ $context =~ ^(32768|65536|131072|262144)$ ]] || fail 'SERINA_API_CONTEXT 可选 32768、65536、131072 或 262144'
         export AILA_SERVER_EXIT_ON_WORKER_FAULT=1
         export SERINA_FIT_OUTPUT=1
-        export SERINA_LOOPBACK=1
-        exec python3 -I tools/serve.py "$envbin" -c 'exec "$@"' serina "/serina/${native}http/AilaServer" --model "$(realpath "$weights")" --worker "/serina/${native}build/AilaWorker" \
-            --model-id serina --port 8787 --no-webui --cors-origin https://web.chatboxai.app \
-            --context "$context" --max-new-tokens auto --prefill-chunk-size 4096 --sessions 1 \
-            --default-temperature 0 --cpu-threads 8 --mtp --no-ple-host-ram
+        chunk=${SERINA_API_CHUNK:-8192}
+        [[ $chunk =~ ^[1-9][0-9]{0,3}$ && $chunk -le 8192 ]] || fail 'SERINA_API_CHUNK 应为 1 到 8192 的整数'
+        exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --nf4 "$envbin" -c 'exec "$@"' serina "/serina/${native}http/AilaServer" --model "$(realpath "$weights")" --worker "/serina/${native}build/AilaWorker" \
+            --model-id serina --no-webui \
+            --context "$context" --max-new-tokens auto --prefill-chunk-size "$chunk" --sessions 1 \
+            --default-temperature 0 --cpu-threads 8 --no-mtp --no-ple-host-ram
         ;;
     smoke|chat|ask|bench)
         inference_defaults

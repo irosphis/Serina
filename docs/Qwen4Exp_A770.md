@@ -234,11 +234,34 @@ The three native outputs were byte-identical with 89.03% routed cache hits. The 
 
 A real 2115-token retrieval prompt put the code word 蓝鲸 before 2056 repetitions of “ river” and queried it at the end. The native SSE worker crossed the sparse boundary, emitted 33 prefill progress frames and returned 蓝鲸 in two tokens. Prompt processing took 165.31 seconds. Over the 167-second monitored run the GPU peaked at 61 °C and 11011 MiB of resident VRAM, averaged 114.87 W board power and showed no thermal or PL1 throttle flags. Process-tree peak RSS was 9901 MiB including file mappings. The repetitive input gave 99.19% expert cache hits. This is a boundary test on a single prompt. Long diverse documents can require many more expert transfers.
 
+### Serina NF4 service on the A770
+
+On 2026-12-16 the Linux service used Aila through `817fafa`, one 40-layer Qwen4-35B-A3B BNB NF4 worker, INT8 KV, 262,144 total tokens, 8 CPU expert threads, 8,192 input tokens per scheduler step and a shared 60 token/s output cap. The Python gateway uses a private AilaServer process and supports the same text, tools, reasoning, search and MCP entry points as the native GSQ service. A change of OpenAI `user` resets the single prefix. Unchanged text can reuse cached blocks after a disconnect. A restart discards the cache.
+
+Using the same 8,192-token inventory prompt on the merged engine with MTP, raising the input chunk from 4,096 to 8,192 reduced time to first content from 4.65 to 4.07 seconds. With BF16 hyper-connection projections and the 1,800 MiB memory reserve, the 37-token prompt took 0.35 s with ordinary generation and 0.38 s with MTP. The uncached 17,873-token input took 9.10 and 9.29 s respectively. Ordinary generation reached 59.82 tokens/s over the 64-token reply and MTP reached 58.05. The API therefore uses ordinary decode. The CLI retains its separate acceleration selector.
+
+The table compares the previous 256K GSQ XMX measurements with the deployed 256K NF4 API, in seconds to the first nonempty text delta. Each measurement used one warmed worker and greedy decoding. The 8K and 18K rows had zero cached tokens. The follow-up reused 17,937 NF4 prompt tokens. Both backends returned the correct inventory code.
+
+| Workload | GSQ 3.25 | NF4 |
+| --- | ---: | ---: |
+| Short, 37 tokens | 0.189 | 0.379 |
+| 8,192 tokens | 6.935 | 3.996 |
+| 17,873 tokens | 14.593 | 9.149 |
+| 17,962-token follow-up | 0.191 | 0.410 |
+
+Three 384-token Chinese answers measured with `bash serina.sh api-test --speed` reached a median 59.82 tokens/s and 0.370 s to first content. The full test command including quick checks averaged 137.6 W board power and peaked at 61 °C. Immediately after the near-full-window workload, the 64-token inventory replies ran at 55.98 and 55.52 tokens/s. The rate limit is a ceiling, and actual output speed depends on load and text. A synthetic 14-tool-result conversation used 46,810 input tokens and took 25.42 s total. The next request reused 46,817 of 46,836 tokens and completed in 0.74 s. Interrupting a separate 47,856-token request after six seconds and resending the full input recovered 16,384 cached tokens and took 16.31 s after retry.
+
+`python3 -I tools/check-long.py --256k` submitted 260,086 input tokens and recovered all three embedded codes in order. First content arrived after 245.46 s with 24 SSE keepalives. A 260,128-token follow-up reused 260,085 tokens and recovered the initial file number in 1.03 s to first content. The two requests averaged 145.7 W board power, peaked at 71 °C and 14,258 MiB of process-local GPU memory, and left at least 17.0 GiB of system memory available. No thermal throttling or additional swap-out was observed. This measures retrieval on generated records. Real conversations vary with the content, tool results and prefix reuse.
+
 ### NF4 and DFlash2 verification
 
-The NF4 module harness reads the supported 35B or 80B geometry from the checkpoint and keeps the lazy weights inside the context lifetime. On the local 35B checkpoint, `--real-model` verified ten indexers with 2048 input channels. The module fixture matched all 2049 selected token positions against the host. The separate `--model` tolerance suite passed its original criteria, with 43 of 48 generated tokens matching between the oneDNN and XMX paths.
+The NF4 module harness reads the supported 35B or 80B geometry from the checkpoint and keeps the lazy weights inside the context lifetime. On the local 35B checkpoint, `--real-model` verified ten indexers with 2048 input channels. The module fixture matched all 2049 selected token positions against the host. The separate `--model` tolerance suite passed its original criteria, with 48 of 48 generated tokens matching between the oneDNN and XMX paths on the Serina preset.
 
-**Open NF4 checkpoint discrepancy.** The 35B `--preset-model` fixture uses the same user turn as the tolerance suite so the native template produces 41 prompt tokens. The original 80B fixture retains its system turn. On 35B the saved state at token 37 was independent of the trailing four tokens. Restoring and replaying it was exact. The two NF4 schedules (split prefill and inline checkpoint capture) nevertheless produced mean KL divergence 0.02035 over 48 teacher-forced steps, failing the 0.01 quality gate. Freezing adaptive swaps yielded 0.02033. Using the prefill expert operator for the four-token suffix yielded 0.02208. Neither experiment changed the deployed NF4 runtime. The GSQ worker has its own decoder and does not use these NF4 checkpoint kernels.
+**35B checkpoint parity.** The 35B fixture uses the tolerance suite's native user turn with 41 prompt tokens and a checkpoint at position 37. The 80B fixture retains its system turn. The old fork restored the checkpoint exactly but split and inline schedules differed by 0.02035 mean KL over 48 teacher-forced steps. Merging Aila through `817fafa` yielded 0.01847 before tuning. The acceptance threshold is 0.01 for both mean KL and mean NLL delta.
+
+The Serina preset retains BF16 hyper-connection projections and keeps 2–8 token input tails on the same packed NF4 GEMM as a longer input. It uses grouped prefill experts for 2–4 input rows. Verification and single-token decode keep their dedicated paths. The first decode step now uses the same path whether a previous request populated the Level Zero graph or not. The initial CPU/GPU partition stays fixed. This preserves CPU overlap and removes variation due to swapping experts between different accumulation paths. Disabling CPU overlap alone was too slow at 18–25 tokens/s. See the [launcher settings](Environment_Variables.md#serina-native-launcher) for direct-binary verification.
+
+On the local A770 these changes gave zero maximum logit NRMSE and zero NLL delta over the 48 steps, with mean KL within floating-point roundoff of zero. Checkpoint restoration, replay and independence from the four future tokens all passed. This covers the 35B canary only. It does not establish exact equivalence for arbitrary prompts or other models.
 
 With the GPU free, `bash serina.sh test-native --with-dflash2` runs the [NF4 end-to-end test](../tests/models/DFlash2Qwen4E2ETests.cpp) against the local NF4 target and [BF16 draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2). The launcher resolves both [model paths](Environment_Variables.md#serina-native-launcher) before starting CTest. Without a draft path the binary returns 77 for an optional skip. Explicitly requesting the pair with incomplete files fails the launcher checks.
 
@@ -503,3 +526,19 @@ For text-only generation — supporting **both greedy and lossless speculative s
 | `PP=2048` Prefill / `tg16` | `1241.8` / `59.1 tok/s` | `1196.6` / `56.8 tok/s` | **`1177.8` / `111.4 tok/s`** | `-5.1%` / **`1.88×`** | `draft=6.25 ms/step` at `ctx=2048` |
 | `PP=4096` Prefill / `tg16` | `1907.6` / `54.6 tok/s` | — | **`1839.7` / `100.6 tok/s`** | `-3.6%` / **`1.84×`** | Single-chunk prefill + `2056`-row tail cap |
 | `PP=8192` Prefill / `tg16` | `2264.5` / `54.0 tok/s` | — | **`2138.0` / `87.9 tok/s`** | `-5.6%` / **`1.63×`** | `draft=6.26 ms/step`, `40.2 MB` peak aux tmp |
+
+---
+
+## 7. Windows 11 Desktop Coexistence & Long-Context Server Tuning (16 GB Arc A770)
+
+When running `AilaServer` (`qwen4exp_nf4`, `Qwen4-35B-A3B BNB-NF4`) unattended on a **Windows 11 + 16 GB Arc A770** host shared with WDDM desktop consumers (DWM, browsers, remote desktop), single-stream `128K` / `256K` stability depends on reserving explicit DXGI headroom and avoiding private RAM exhaustion:
+
+- **Recommended Single-Stream Server Profile**:
+  - `--sessions 1 --decode-batch-size 1 --kv-type int8 --prefill-chunk-size 4096 --mtp --mtp-max-context <ctx>` (`131072` or `262144`), plus `AILA_Q4E_LM_HEAD_NF4=1` when maximizing GPU-resident MoE expert slots (`--cpu-threads` tuned to physical cores).
+  - Keep `--no-ple-host-ram` (the default) on 32 GB system-memory hosts at `256K`: `262K` INT8 QSA host KV/state mirrors allocate `~2.9 GiB` (`SessHost`), so leaving the `~11.9 GiB` PLE shards memory-mapped prevents unnecessary private commit growth.
+- **WDDM VRAM Reserve (`AILA_Q4E_VRAM_RESERVE_MB`)**:
+  - The built-in default (`1400 MB`, or `1200 MB` on quiet headless-like single-session setups) is comfortable at `128K`.
+  - At **`256K` (`--context 262144`)**, setting `AILA_Q4E_VRAM_RESERVE_MB=1800` reserves extra DXGI headroom for DWM/desktop surfaces before capping adaptive GPU expert slots (`6,531` GPU-resident / `3,709` CPU cold experts, `ModelResidentDevice=12.37 GiB`, `SessDev=421.5 MiB`, peak DXGI dedicated VRAM `~14.4 GB` / `15.9 GB`), preventing WDDM eviction stalls while holding `86.0–87.6 tok/s` decode and `1,755–1,887.6 tok/s` 12K prefill.
+- **Daemon Recovery & Prefix-Cache Hygiene**:
+  - Set `AILA_SERVER_EXIT_ON_WORKER_FAULT=1` under Windows Task Scheduler / service wrappers so faulted workers exit with code `3` for automatic restart (see [inference-server.md](inference-server.md)).
+  - Keep `system` prompts byte-identical across turns and append volatile state (timestamps, turn history) at the end so Hybrid GDN snapshots remain reusable under `--reuse-sessions 1`.

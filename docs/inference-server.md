@@ -61,6 +61,9 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--config` | `<exe_dir>/aila-server.json` | 可选持久化 JSON 配置文件；启动时仅在文件存在时读取，命令行显式参数优先级高于配置文件；通过 WebUI 或 `/api/config` 保存时创建/原子更新 |
 | `--backend` | `auto`（自动识别） | 显式传 `auto` 或省略时，根据 `--model` 目录下的 `config.json`（及 YOLO26 `manifest.json`）通过 `ModelSpec` 自动推断 `qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4`、`diffusion_gemma_nf4`、`qwen3_asr`、`qwen3_forced_aligner`、`qwen3_tts` 或 `yolo26`（纯多模态模式可解析为具体媒体后端或 `multimodal`）；传入具体后端名时跳过自动推断 |
 | `--kv-type` | `auto` | `auto`、`bf16` 或 `int8`（`qwen4exp_nf4` 适用） |
+| `--llm-device-selector` | 空（继承进程环境） | 仅 LLM Worker 进程的 `ONEAPI_DEVICE_SELECTOR`（如 `level_zero:0`）；与 `--media-device-selector` 配合可在多 GPU 系统上将 LLM 与媒体模型分到不同显卡 |
+| `--media-device-selector` | 空（继承进程环境） | 仅 ASR/Align/TTS/YOLO Worker 进程的 `ONEAPI_DEVICE_SELECTOR`（如 `level_zero:1`）；为空时继承服务进程环境。注意：选择器只作用于 `ONEAPI_DEVICE_SELECTOR`，服务进程环境中的 `ZE_AFFINITY_MASK` 等亲和性变量仍会原样传给所有 Worker |
+| `--process-priority` | `normal` | 服务进程及子 Worker 调度优先级：`normal`、`above_normal`、`high`（优先级：`CLI > 配置文件 > 环境变量 AILA_SERVER_PRIORITY > normal`）；在初始化 Worker 前应用，使 Windows 子 Worker 同步继承避免桌面进程抢占 |
 | `--asr-model` / `--align-model` / `--tts-model` / `--yolo-model` | 空 | 可选协同托管的多模态模型目录；配置任一模态时可省略 `--model` |
 | `--asr-max-seq` / `--align-max-seq` / `--tts-max-seq` | 4096 | 32–262144，ASR / ForcedAligner / TTS Worker 最大序列长度 |
 | `--log-level` | `info` | `verbose`、`debug`、`info`、`warning`、`error`（未显式指定时回退 `AILA_LOG_LEVEL`）；支持 `/api/config` 热更新并同步到活跃 Worker |
@@ -80,10 +83,10 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--attach` | 空 | 以独立监控客户端附着到运行中的 `AilaServer`（沿用主 CLI `--api-key`、`--tui-compact`、`--tui-plain`、`--tui-seam`、`--tui-refresh-ms`） |
 | `top [URL]` | 子命令 | 独立监控子命令（另支持 `--host`/`--port`、`--view 1..4`、`--demo`、`--dump WxH` 等快捷参数） |
 | `--no-warmup` | 关闭=false（默认启用） | 跳过启动阶段模型预热（默认启动时提前完成模型加载 + prefill/decode JIT 预热） |
-| `--context` | 4096 | 32–262144 token |
+| `--context` | 4096 | 32–1048576 token（实际可用值仍受模型 `max_position_embeddings` 约束） |
 | `--prefill-chunk-size` | 512 / 8192 | 1–8192，单步调度 prefill 分块大小（`qwen4exp_nf4` 默认 8192，其余后端 512） |
 | `--mtp` / `--no-mtp` | `auto` | 启用或关闭投机 MTP 解码（支持 `--mtp` / `--no-mtp` / `--mtp=auto|on|off`，适用于 `qwen4exp_nf4`） |
-| `--mtp-max-context` | 262144 | MTP 追踪的最大上下文长度（2–262144） |
+| `--mtp-max-context` | 262144 | MTP 追踪的最大上下文长度（2–1048576，默认仍为 262144） |
 | `--cpu-threads` | `clamp(cores/2,1,8)` | `Qwen4Exp` 冷专家 CPU 线程池上限（1–18） |
 | `--ple-host-ram` / `--no-ple-host-ram` | `off` | 将 `Qwen4Exp` PLE N-gram 表拷入匿名主机内存，消除磁盘缺页抖动 |
 | `--dflash2-model` | 空 | 启用 DFlash 2 外部块并行草稿器目录（支持 `qwen4exp_nf4` 与 `qwen35_*`，纯文本请求同时支持 greedy 与无损投机采样 `temperature > 0` / `top_p` / `top_k <= 64` / `seed`，并支持多轮快照复用与空闲卸载；penalties、`top_k > 64`、`AILA_DEVICE_SAMPLING=0` 与 vision 自动透明回退单 token 解码；启用时与内置 `--mtp` 严格互斥，自动将 MTP 显存置零） |
@@ -91,13 +94,13 @@ $env:AILA_VLM_KV_QUANT = '0'
 | `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` | `off` | 将 DFlash 2 选择器码本（约 242.5 MB）保留在显存而非主机 mmap（默认关闭） |
 | `--sessions` | 4 | 1–4 个同时占用的请求槽 |
 | `--decode-batch-size` | 1 | 1–4，且不超过 sessions；同 LoadedModel/固定 adapter 的就绪 decode 行上限 |
-| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；传入 `--reuse-sessions 0` 可关闭 |
+| `--reuse-sessions` | 1 | `0/1`；默认开启，基于最长公共前缀（LCP ≥ 90%）+ `Truncate` 增量复用已完成 token 前缀（`qwen3_nf4`、`qwen3_bf16`、`qwen35_nf4`、`qwen35_bf16`、`qwen4exp_nf4` 均支持）；弱匹配且存在空闲槽位时优先保留既有缓存并新开槽位，槽位满载时按最短未锁定缓存优先淘汰（`POST /api/cache/lock` 可显式锁定保护重要长前缀会话，全锁定满载时返回 `429`）；传入 `--reuse-sessions 0` 可关闭 |
 | `--max-device-bytes` | 0 | Context 显式 device USM 上限，包含权重/缓存/执行 scratch；0 不启用 |
 | `--max-pinned-host-bytes` | 0 | Context 显式 pinned host USM 上限；0 不启用 |
 | `--max-session-host-bytes` | 0 | 全部 Session host mirror payload 上限；0 不启用 |
-| `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..262144`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
+| `--max-new-tokens` | `auto` (`0`) | 每请求生成上限：`0` / `auto` 动态跟随有效上下文（`context − 1`），或显式指定 `1..1048576`（超过有效上下文时自动缩至 `context − 1`）；HTTP 请求省略 `max_tokens` 时亦自动按剩余上下文适配 |
 | `--default-temperature` | 0.6 | 0–2，请求未传 `temperature` 时的默认值 |
-| `--max-body-bytes` | `auto` (`0`) | 聊天请求体与渲染后 prompt 的应用层字节上限：`0` / `auto` 按当前上下文自动缩放（`[2 MiB, 32 MiB]`，4K–32K 为 2 MiB，64K 为 4 MiB，128K 为 8 MiB，256K 为 16 MiB），或显式指定 `65536..33554432`（32 MiB）；Drogon 框架层对所有请求（含视觉与媒体路由）的请求体/内存上限为 64 MiB |
+| `--max-body-bytes` | `auto` (`0`) | 聊天请求体与渲染后 prompt 的应用层字节上限：`0` / `auto` 按当前上下文自动缩放（`[2 MiB, 32 MiB]`，4K–32K 为 2 MiB，64K 为 4 MiB，128K 为 8 MiB，256K 为 16 MiB，512K 及以上饱和为 32 MiB），或显式指定 `65536..33554432`（32 MiB）；Drogon 框架层对所有请求（含视觉与媒体路由）的请求体/内存上限为 64 MiB |
 | `--max-output-bytes` | `auto` (`0`) | 序列化输出字节上限：`0` / `auto` 按有效 `max_new_tokens` 自动缩放（`[256 KiB, 256 MiB]`），或显式指定 `4096..268435456`（256 MiB）；预留 2048 字节错误收尾 |
 | `--stream-buffer-bytes` | 524288 | 32768–16777216（32 KiB–16 MiB），Trantor 待写数据门限 |
 | `--stream-stall-ms` | 30000 | 100–300000，持续无法接纳下一帧的 SSE 停滞超时（ms） |
@@ -143,7 +146,7 @@ Server 要求 Worker 的 `allocation_limits_v1` 能力，并检查额度确认�
 | 省略 CLI，配置 `api_key` 为空或缺省 | 若进程环境中存在非空 `AILA_SERVER_API_KEY` 则回退启用；否则关闭（注意 `POST /api/restart` 继承原启动环境） |
 
 - **公开端点（无需鉴权）**：`OPTIONS *`（CORS 预检）、`GET /health` 以及 `--no-webui` 未关闭时的静态 WebUI 资源（`/`、`/index.html`、`/app.css`、`/i18n.js`、`/markdown.js`、`/extras.js`、`/monitor.js`、`/app.js`、`/logo.svg`、`/banner.svg`、`/favicon.svg`、`/favicon.ico`）。
-- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/telemetry`、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
+- **受保护端点（必须携带 `Authorization: Bearer <apiKey>`）**：`/v1/models`、`/v1/chat/completions`、`/v1/audio/transcriptions`、`/v1/audio/alignments`、`/v1/audio/speech`、`/v1/vision/detections`、`/api/telemetry`、`/api/cache/lock`（POST `{session_id, locked}`）、`/api/config`（GET/POST）、`/api/logs`、`/api/restart`。缺少或密钥不匹配时使用常量时间比对拒绝并返回 HTTP `401 Unauthorized`（响应头 `WWW-Authenticate: Bearer realm="AilaServer"`，错误码 `invalid_api_key`）。
 - 开启 CORS 时（默认 `--cors-origin *`，设为 `none`/`off` 可关闭），所有普通 JSON、SSE 流式、401/4xx/5xx 错误及 `OPTIONS` 预检响应均携带 `Access-Control-Allow-Origin`、`Access-Control-Allow-Methods: GET, POST, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With` 与 `Access-Control-Max-Age: 86400`。
 
 示例：
@@ -236,7 +239,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 请求空闲超时（`--request-timeout-ms`，默认 `0` 不限制；显式配置 `1000..86400000` ms）采用独立 IO 计时器按“无进展空闲时长”滑动计算：每次会话就绪、视觉编码/提交或收到新 token 均顺延期限，因此持续吐字的流式长思考不会因总耗时超过阈值被中断；真正触发超时时先进入短暂优雅收尾窗口（未发响应头返回 HTTP 504 JSON，SSE 已开始则发送 `data: {"error":...}` + `[DONE]` 后半关闭），宽限期内仍未交付再强关连接。单次等待超时不主动杀掉共享 Worker。Session 异步释放后可能短暂占用容量，创建新 Session 遇到 ResourceLimit 时允许 2 秒重试窗口；取消与最终 JSON / `[DONE]` 接纳使用同一把锁，避免成功终态与取消同时被记录。
 
-关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。客户端主动取消请求后，底层会话回滚至已提交校验的 KV/状态前缀（并在重复 prompt 场景下保留 N-1 快照），供下一轮续用。Worker 故障使未完成请求失败，后续推理默认返回 503；若设置 `AILA_SERVER_EXIT_ON_WORKER_FAULT=1`，连续两次 500 ms 轮询检测到 LLM Worker 处于 `Faulted`/`Closed` 时服务端将以退出码 `3` 主动退出，配合 systemd 等进程守护自动重启恢复。
+关闭顺序是停止准入、取消请求/关闭连接、等待 Worker Shutdown、join 请求线程池、确认请求和连接集合排空，再退出 IO loop。客户端主动取消请求后，底层会话回滚至已提交校验的 KV/状态前缀（并在重复 prompt 场景下保留 N-1 快照），供下一轮续用。Worker 故障使未完成请求失败，后续推理默认返回 503（便于开发态保留 `/health` 故障现场与转储排查）；生产环境若挂接 Windows 任务计划程序 / NSSM / systemd / 容器守护进程，建议显式设置 `AILA_SERVER_EXIT_ON_WORKER_FAULT=1`，连续两次 500 ms 轮询检测到 LLM Worker 处于 `Faulted`/`Closed` 时服务端将以退出码 `3` 主动退出并触发守护进程自动重启恢复。
 
 ## 依赖与额度边界
 
@@ -246,7 +249,7 @@ usage 的 `prompt_tokens` 包括完整模板化输入，`completion_tokens` 来�
 
 聊天请求体与渲染后 prompt 的应用层上限默认按上下文自动缩放（`--max-body-bytes` 默认 `0`/`auto`，在 2 MiB–32 MiB 间随上下文线性扩展，256K 上下文自动为 16 MiB，也可显式配置 `65536..33554432`）；Drogon 框架层的请求体与内存上限为 64 MiB（视觉请求与媒体路由 `/v1/audio/*`、`/v1/vision/detections` 受此上限约束），连接上限 128。正常输出以 `maxOutputBytes−2048` 分别限制原始生成文本和序列化输出，预留 2048 字节用于错误收尾；SSE 累计预算包括 `[DONE]`。输出预算、单帧额度和 Trantor 额度是各自的 payload 限制，**不是总 RSS 或显存上限**。它们不覆盖内核 socket buffer、Drogon 全部 header/parser 内存、allocator、权重、共享 scratch 和 oneDNN/driver 分配。非流式 JSON 有单独的输出预算，不使用 SSE 的 pending 门限。单独限制连接数并不能证明全部 HTTP 内存已精确有界。
 
-远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
+远端 Hybrid 固定关闭 recurrent snapshots，必要 host mirror 仍保留。IPC 可协商 `session_context_v1` 执行 reset/truncate；Hybrid 没有可用 checkpoint 时 truncate 返回实际恢复长度0，调用方须重新补算上下文。因此对 Hybrid 模型（`qwen4exp_nf4` / `qwen35_*`）启用 `--reuse-sessions 1` 时，客户端应**保持 `system` 提示词及稳定前缀逐字节不变**，将动态时间戳、轮次状态或工具结果追加在对话尾部：GDN 循环状态快照仅在已提交的序列长度边界记录，若只改动 `system` 末尾单个字段，即便前缀 LCP 达到 99% 也会因找不到 `<= lcp` 的检查点而触发 `trunc_restored=0`（整段重算 prefill，命中率降至 0%）；而保持不变前置前缀并在尾部追加新轮次时，可稳定命中最近检查点仅增量 prefill 新增末尾 token。`sessionReservationBytes` / `cacheBytes` 包含 Full KV、递归矩阵和卷积状态的 device payload；host mirror 受Session数及独立的 `--max-session-host-bytes` 限制，未纳入device字节额度，host上限为0时不启用字节限制。进程内 Hybrid 默认4个快照的API不受此设置影响。
 
 本服务当前用于本机或受控局域网 HTTP/1.1 文本与多模态推理（已支持 CORS 跨域、`--api-key` Bearer 鉴权以及文本、ASR 语音识别、TTS 语音合成、YOLO 目标检测接口）；TLS、HTTP/2、代理环境、持久连接、远程 URL 媒体拉取、完整内存准入和长期压力/性能分布仍需后续实现或验收。新增 decode 合批先完成独立数值与功能边界检查，再安排集中压力测试。
 

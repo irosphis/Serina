@@ -1,17 +1,23 @@
-"""Supervise one Aila worker for both loopback and the private Tailscale address."""
-import http.client
+"""Shared private listeners and the loopback-only Aila subprocess for Serina."""
+
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
-import time
 
-stopping = False
+import aiohttp
+from aiohttp import web
+
+import gsq_search
+
 notify_socket = os.environ.pop("NOTIFY_SOCKET", "")
 loopback = "127.0.0.1"
 
@@ -31,20 +37,6 @@ def private_address():
     return None
 
 
-def ready(host):
-    conn = http.client.HTTPConnection(host, 8787, timeout=2)
-    try:
-        conn.request("GET", "/v1/models",
-                     headers={"Authorization": "Bearer " + os.environ["AILA_SERVER_API_KEY"]})
-        response = conn.getresponse()
-        return response.status == 200 and any(
-            item.get("id") == "serina" for item in json.load(response).get("data", []))
-    except (OSError, http.client.HTTPException, ValueError):
-        return False
-    finally:
-        conn.close()
-
-
 def report_ready(host):
     status = f"serina  http://{host}:8787/v1"
     print(status, flush=True)
@@ -54,43 +46,143 @@ def report_ready(host):
             notifier.sendto(f"READY=1\nSTATUS={status}".encode(), endpoint)
 
 
-def stop(signum, frame):
-    global stopping
-    stopping = True
+class NF4:
+    """Use Aila's own template, tool codec, session cache and token accounting."""
 
+    backend = "qwen4exp_nf4"
 
-if __name__ == "__main__":
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, stop)
+    def __init__(self, client, model):
+        self.client = client
+        # Expose only capabilities that the text gateway actually forwards.
+        self.model = {field: model[field] for field in (
+            "id", "object", "created", "owned_by", "backend", "context_length", "max_completion_tokens",
+            "reasoning_effort_supported", "reasoning_effort_levels",
+        ) if field in model}
+        self.model.update(vision=False, default_reasoning_effort="none")
+        self.busy = False
 
-    host = private_address() or loopback
-    with tempfile.TemporaryDirectory(dir=".local/api") as run:
-        target = Path("/serina/api") / Path(run).name
-        server = subprocess.Popen([*sys.argv[1:], "--host", host, "--config", str(target / "server.json"),
-                                   "--shutdown-file", str(target / "stop")],
-                                  start_new_session=True, stdin=subprocess.DEVNULL)
-        announced = False
-        next_address_check = time.monotonic() + 10
+    async def chat(self, request, params):
+        if self.busy:
+            return web.json_response({"error": {"code": "busy", "message": "Decoder busy"}}, status=429)
+        user = params.pop("user", None)
+        if user is not None:
+            if not isinstance(user, str):
+                raise ValueError("Expected a string user identifier")
+            params["prompt_cache_key"] = hashlib.sha256(user.encode()).hexdigest()
+        params.pop("chat_template_kwargs", None)
+        if "reasoning_budget" in params:
+            params["max_thinking_tokens"] = params.pop("reasoning_budget")
+        if params.get("response_format") == {"type": "text"}:
+            del params["response_format"]
+        if params.get("logit_bias") == {}:
+            del params["logit_bias"]
+        self.busy = True
         try:
-            while server.poll() is None and not stopping:
-                if not announced and ready(loopback) and (host == loopback or ready(host)):
-                    report_ready(host)
-                    announced = True
-                if time.monotonic() >= next_address_check:
-                    current = private_address()
-                    # A newly assigned address requires fresh listeners. systemd
-                    # relaunches us after a clean stop, even when booting offline.
-                    if current and current != host:
-                        print("Tailscale 地址已变化，重新加载监听地址", flush=True)
-                        break
-                    next_address_check = time.monotonic() + (10 if host == loopback else 60)
-                time.sleep(0.5)
+            await gsq_search.prepare(params)
+            params.pop("web_search_options", None)
+            sources = params.pop("_sources", "")
+            if sources:
+                # A search turn may consume tool history but cannot run new client tools.
+                params.pop("tools", None)
+                params.pop("tool_choice", None)
+                params.pop("parallel_tool_calls", None)
+            async with self.client.post(
+                "/v1/chat/completions", json=params, allow_redirects=False
+            ) as reply:
+                if reply.status != 200 or not params.get("stream"):
+                    payload = await reply.read()
+                    if sources and reply.status == 200:
+                        data = json.loads(payload)
+                        for choice in data["choices"]:
+                            msg = choice["message"]
+                            if choice["finish_reason"] == "stop" and msg.get("content"):
+                                msg["content"] += sources
+                        return web.json_response(data)
+                    return web.Response(status=reply.status, body=payload, content_type="application/json")
+                return await relay(request, reply, sources)
+        except (aiohttp.ClientError, TimeoutError, ConnectionError):
+            raise web.HTTPBadGateway(text="Serina backend unavailable")
         finally:
-            if server.poll() is None:
-                (Path(run) / "stop").touch()
+            self.busy = False
+
+
+async def relay(request, reply, sources):
+    # Preserve native SSE keepalives, usage, tool-call fragments and finish order.
+    response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+    await response.prepare(request)
+    try:
+        if not sources:
+            async for part in reply.content.iter_any():
+                await response.write(part)
+        else:
+            has_answer = False
+            async for line in reply.content:
+                if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+                    data = json.loads(line[5:])
+                    for choice in data.get("choices", ()):
+                        if choice.get("delta", {}).get("content"):
+                            has_answer = True
+                        if has_answer and choice.get("finish_reason") == "stop":
+                            extra = dict(choice, delta={"content": sources}, finish_reason=None)
+                            frame = dict(data, choices=[extra])
+                            frame.pop("usage", None)
+                            await response.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
+                            has_answer = False
+                await response.write(line)
+        await response.write_eof()
+    except (ValueError, aiohttp.ClientError, TimeoutError, ConnectionError):
+        # Never synthesize a successful [DONE] on broken streams.
+        if request.transport:
+            request.transport.close()
+    return response
+
+
+@asynccontextmanager
+async def nf4_worker(args, stop):
+    context = int(args[args.index("--context") + 1])
+    with socket.socket() as sock:
+        sock.bind((loopback, 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory(dir=".local/api") as tmp:
+        cfg = Path("/serina/api") / Path(tmp).name
+        secret = secrets.token_hex(32)
+        child = await asyncio.create_subprocess_exec(
+            *args, "--host", loopback, "--port", str(port),
+            "--config", str(cfg / "server.json"), "--shutdown-file", str(cfg / "stop"),
+            env=dict(os.environ, AILA_SERVER_API_KEY=secret),
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            async with aiohttp.ClientSession(
+                base_url=f"http://{loopback}:{port}",
+                headers={"Authorization": "Bearer " + secret},
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=3600),
+                json_serialize=lambda data: json.dumps(data, ensure_ascii=False),
+            ) as client:
+                async with asyncio.timeout(155):
+                    while not stop.is_set():
+                        if child.returncode is not None:
+                            raise RuntimeError("Aila exited during loading")
+                        try:
+                            async with client.get("/v1/models", timeout=3, allow_redirects=False) as reply:
+                                if reply.status == 200:
+                                    model, = (await reply.json())["data"]
+                                    if (model["id"] != "serina" or model["backend"] != NF4.backend
+                                            or model["context_length"] != context
+                                            or model["max_completion_tokens"] != context - 1):
+                                        raise RuntimeError("Unexpected NF4 model or window")
+                                    break
+                        except (aiohttp.ClientError, TimeoutError):
+                            pass
+                        await asyncio.sleep(0.4)
+                    else:
+                        raise asyncio.CancelledError
+                yield NF4(client, model), child
+        finally:
+            if child.returncode is None:
+                (Path(tmp) / "stop").touch()
                 try:
-                    server.wait(timeout=25)
-                except subprocess.TimeoutExpired:
-                    os.killpg(server.pid, signal.SIGTERM)
-                    server.wait(timeout=5)
-        sys.exit(server.returncode)
+                    await asyncio.wait_for(child.wait(), 24)
+                except TimeoutError:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    await asyncio.wait_for(child.wait(), 6)

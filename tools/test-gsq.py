@@ -339,6 +339,79 @@ BLOCK = ("<tool_call>\n<function=inventory>\n<parameter=id>\n007\n</parameter>\n
          "<parameter=amount>\n2\n</parameter>\n</function>\n</tool_call>")
 
 
+
+class NF4Tests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        async def backend(req):
+            self.payload = await req.json()
+            self.assertEqual(req.headers.get("Authorization"), "Bearer internal")
+            if self.payload.get("max_tokens") == 2:
+                return web.json_response({"error": {"code": "bad_request"}}, status=400)
+            if not self.payload.get("stream"):
+                return web.json_response({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+            return web.Response(content_type="text/event-stream", body=(
+                b': keepalive\n\ndata: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                b'data: {"choices":[],"usage":{"completion_tokens":1}}\n\ndata: [DONE]\n\n'
+            ))
+
+        mock = web.Application()
+        mock.router.add_post(api.CHAT, backend)
+        server = TestServer(mock)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        local = aiohttp.ClientSession(base_url=server.make_url("/"), headers={"Authorization": "Bearer internal"})
+        self.addAsyncCleanup(local.close)
+        model = dict(api.PUBLIC["data"][0], backend="qwen4exp_nf4")
+        self.worker = api.NF4(local, model)
+        self.client = TestClient(TestServer(api.gateway(None, b"demo", self.worker)))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def post(self, **opts):
+        return await self.client.post(api.CHAT, json=dict(MESSAGE, **opts), headers=AUTH)
+
+    async def test_nf4_scope_and_limits(self):
+        models = await self.client.get(api.MODELS, headers=AUTH)
+        self.assertEqual((await models.json())["data"], [self.worker.model])
+        self.assertEqual((await self.client.get(api.MODELS)).status, 401)
+        r = await self.post(user="alice", max_completion_tokens=262144, thinking_budget=33, top_k=5)
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.payload["max_tokens"], 262144)
+        self.assertEqual(self.payload["max_thinking_tokens"], 33)
+        self.assertEqual(self.payload["top_k"], 5)
+        self.assertNotIn("user", self.payload)
+        scope = self.payload["prompt_cache_key"]
+        await self.post(user="bob", prompt_cache_key=scope)
+        self.assertNotEqual(self.payload["prompt_cache_key"], scope)
+        self.assertEqual(self.payload["reasoning_effort"], "none")
+        self.assertNotIn("chat_template_kwargs", self.payload)
+        self.assertEqual((await self.post(user=[])).status, 400)
+        self.assertEqual((await self.post(max_tokens=2, stream=True)).status, 400)
+        self.worker.busy = True
+        self.assertEqual((await self.post()).status, 429)
+
+    async def test_nf4_search(self):
+        pages = [("Title", "text", "https://example.org/")]
+        with patch.object(api.gsq_search, "search", AsyncMock(return_value=pages)) as search:
+            r = await self.post(stream=True, tools=[FUNCTION])
+            self.assertIn(b": keepalive", await r.read())
+            self.assertEqual(self.payload["tools"], [FUNCTION])
+            search.assert_not_awaited()
+            r = await self.post(web_search_options={"query": "public"}, tools=[FUNCTION])
+            self.assertIn("https://example.org/", (await r.json())["choices"][0]["message"]["content"])
+            search.assert_awaited_once_with("public", 3)
+            for key in ("tools", "_sources", "web_search_options"):
+                self.assertNotIn(key, self.payload)
+            r = await self.post(messages=[dict(role="user", content="/search public")], stream=True)
+            lines = [line[5:].strip() for line in (await r.read()).splitlines() if line.startswith(b"data:")]
+            self.assertEqual(lines.pop(), b"[DONE]")
+            frames = [json.loads(line) for line in lines]
+            self.assertEqual(frames[-1]["usage"]["completion_tokens"], 1)
+            self.assertEqual(frames[-2]["choices"][0]["finish_reason"], "stop")
+            self.assertIn("https://example.org/", frames[-3]["choices"][0]["delta"]["content"])
+
+
 class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.child = Mock()

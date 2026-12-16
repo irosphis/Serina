@@ -21,7 +21,9 @@
 #include "vision/Qwen35VisionEncoder.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <string>
 #include <type_traits>
@@ -67,7 +69,42 @@ struct DeviceState {
     // Device spans need the opt-in profiling queue; see MakeDeviceContext.
     Context context{MakeDeviceContext(trace.get())};
     mutable std::mutex mutex;
+    mutable std::atomic<uint32_t> lifecycleWaiters{0};
+    mutable std::mutex lifecycleGateMutex;
+    mutable std::condition_variable lifecycleGateCv;
     RuntimeFaultRecord fault;
+
+    // Fair handoff for short session lifecycle operations (CreateSession,
+    // Reset, Truncate, Destroy, Vision) against tight Scheduler::Run() decode
+    // loops. Without this, Windows SRWLOCK barging lets active decode steps
+    // starve arriving sessions for seconds under concurrency.
+    struct LifecycleLock {
+        const DeviceState& state;
+        std::unique_lock<std::mutex> lock;
+
+        explicit LifecycleLock(const DeviceState& s) : state(s) {
+            state.lifecycleWaiters.fetch_add(1, std::memory_order_acq_rel);
+            lock = std::unique_lock<std::mutex>(state.mutex);
+            if (state.lifecycleWaiters.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> gate(state.lifecycleGateMutex);
+                state.lifecycleGateCv.notify_all();
+            }
+        }
+    };
+
+    struct StepLock {
+        std::unique_lock<std::mutex> lock;
+
+        explicit StepLock(const DeviceState& s) {
+            if (s.lifecycleWaiters.load(std::memory_order_acquire) != 0) {
+                std::unique_lock<std::mutex> gate(s.lifecycleGateMutex);
+                s.lifecycleGateCv.wait_for(gate, std::chrono::milliseconds(5), [&] {
+                    return s.lifecycleWaiters.load(std::memory_order_acquire) == 0;
+                });
+            }
+            lock = std::unique_lock<std::mutex>(s.mutex);
+        }
+    };
     size_t loadedModels = 0;
 
     void CheckUsable() {
@@ -179,8 +216,9 @@ public:
         if (!cache) return;
         // Keep the model/runtime alive while every Tensor is freed, including
         // when the caller has already dropped its model and runtime handles.
-        std::lock_guard<std::mutex> lock(model->device->mutex);
+        DeviceState::LifecycleLock lock(*model->device);
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionDestroy, TraceFields());
+        SyncPendingAuxL0NoThrow();
         model->device->DrainNoThrow();
         if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             auto& list = model->q4eSessions;
@@ -209,12 +247,20 @@ public:
     bool IsGpuSuspended() const noexcept override {
         return gpuSuspended;
     }
+    void SyncPendingAuxL0() {
+        if (model->mtp) model->mtp->SyncPendingL0();
+        if (model->dflash2) model->dflash2->SyncPendingL0();
+    }
+    void SyncPendingAuxL0NoThrow() noexcept {
+        try { if (model->mtp) model->mtp->SyncPendingL0(); } catch (...) {}
+        try { if (model->dflash2) model->dflash2->SyncPendingL0(); } catch (...) {}
+    }
     bool SuspendGpuStateLocked() override {
         if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
             return false;
         } else {
             if (gpuSuspended || !cache) return false;
-            if (model->dflash2) model->dflash2->SyncPendingL0();
+            SyncPendingAuxL0();
             if (!ModelBackend().SuspendSession(model->device->context, *cache)) {
                 return false;
             }
@@ -233,7 +279,7 @@ public:
         if (!m.q4eIdleOffloadEnabled) return;
         for (SessionBackend* peer : m.q4eSessions) {
             if (!peer || peer == exclude) continue;
-            if (!peer->IsLeased() && !peer->IsGpuSuspended()) {
+            if (!peer->IsLeased() && !peer->IsGpuSuspended() && peer->ContextLength() > 0) {
                 if (peer->SuspendGpuStateLocked() && m.q4eResidentCount > 0) {
                     --m.q4eResidentCount;
                 }
@@ -263,7 +309,7 @@ public:
 
     void Initialize() {
         aila::ScopedLogDeferral deferLogs;
-        std::lock_guard<std::mutex> lock(model->device->mutex);
+        DeviceState::LifecycleLock lock(*model->device);
         model->device->CheckUsable();
         const auto& options = model->options;
         if (model->activeSessions >= options.maxSessions ||
@@ -351,7 +397,7 @@ public:
                     }
                 }
                 auto& device = *model->device;
-                std::lock_guard<std::mutex> lock(device.mutex);
+                DeviceState::StepLock lock(device);
                 device.CheckUsable();
                 if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     try {
@@ -425,7 +471,7 @@ public:
             return std::nullopt;
         } else {
             auto& device = *model->device;
-            std::lock_guard<std::mutex> lock(device.mutex);
+            DeviceState::StepLock lock(device);
             device.CheckUsable();
             try {
                 EnsureGpuResidentAndEvictIdlePeersLocked();
@@ -462,11 +508,12 @@ public:
     }
 
     void Reset() override {
-        std::lock_guard<std::mutex> lock(model->device->mutex);
+        DeviceState::LifecycleLock lock(*model->device);
         model->device->CheckUsable();
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
         ClearPendingVision();
         appliedVisionSpans.clear();
+        SyncPendingAuxL0();
         MutateCache([&] { ModelBackend().Reset(*cache); });
         if (model->mtp && mtpState) { model->mtp->RestoreSnapshot(*mtpState, 0); }
         if (model->dflash2 && dflash2State) {
@@ -487,7 +534,7 @@ public:
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         } else {
             auto& device = *model->device;
-            std::lock_guard<std::mutex> lock(device.mutex);
+            DeviceState::LifecycleLock lock(device);
             device.CheckUsable();
             if (!model->visionEnabled || !model->visionEncoder || !model->visionEncoder->ready() ||
                 model->visionImageTokenId < 0) {
@@ -557,7 +604,7 @@ public:
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         } else {
             auto& device = *model->device;
-            std::lock_guard<std::mutex> lock(device.mutex);
+            DeviceState::LifecycleLock lock(device);
             device.CheckUsable();
             if (!model->visionEnabled || model->visionImageTokenId < 0) {
                 throw Error(ErrorCode::UnsupportedModel, "Loaded model does not have an active vision encoder");
@@ -707,12 +754,13 @@ public:
     }
 
     int Truncate(int length) override {
-        std::lock_guard<std::mutex> lock(model->device->mutex);
+        DeviceState::LifecycleLock lock(*model->device);
         model->device->CheckUsable();
         auto fields = TraceFields();
         fields.targetPosition = length;
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionTruncate, fields);
         int restored = 0;
+        SyncPendingAuxL0();
         MutateCache([&] {
             if (length > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
             restored = ModelBackend().Truncate(*cache, length);
@@ -863,7 +911,7 @@ private:
                                 bool forceSnapshot = false) {
         aila::ScopedLogDeferral deferLogs;
         auto& device = *model->device;
-        std::lock_guard<std::mutex> lock(device.mutex);
+        DeviceState::StepLock lock(device);
         device.CheckUsable();
         auto& context = device.context;
         auto& slot = *model->workspace;
@@ -911,7 +959,7 @@ private:
             } dflash2Guard{};
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
                           std::is_same_v<Backend, Qwen35HybridBackend>) {
-                if (model->dflash2) model->dflash2->SyncPendingL0();
+                SyncPendingAuxL0();
                 if (model->dflash2 && dflash2State) {
                     bool visionActive = false;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
@@ -1072,9 +1120,7 @@ public:
         if (!DecodeBatchKey()) {
             throw Error(ErrorCode::UnsupportedModel, "Loaded model configuration does not support decode batching");
         }
-        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
-            throw Error(ErrorCode::UnsupportedModel, "Qwen4Exp does not support cross-session decode batching");
-        } else {
+        {
             std::vector<ModelSessionBackend*> members;
             std::vector<typename Backend::Session*> caches;
             std::vector<int> tokens;
@@ -1098,7 +1144,7 @@ public:
             std::vector<ExecutionResult> results(rows.size());
             aila::ScopedLogDeferral deferLogs;
             auto& device = *model->device;
-            std::lock_guard<std::mutex> lock(device.mutex);
+            DeviceState::StepLock lock(device);
             device.CheckUsable();
             auto& context = device.context;
             auto& slot = *model->workspace;
@@ -1107,13 +1153,32 @@ public:
             fields.tokenCount = static_cast<int64_t>(rows.size());
             ExecutionScope stage(device.trace.get(), ExecutionStage::DecodeBatch, fields);
             try {
+                SyncPendingAuxL0();
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    for (auto* member : members) {
+                        member->EnsureGpuResidentAndEvictIdlePeersLocked();
+                    }
+                }
                 slot.Ensure(context, rows.size());
-                context.memcpy_h2d_async(slot.tokenIds.data(), tokens.data(), tokens.size() * sizeof(int));
+                if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    context.memcpy_h2d_async(slot.tokenIds.data(), tokens.data(), tokens.size() * sizeof(int));
+                }
                 Tensor* logits = nullptr;
                 {
                     ExecutionScope submitted(device.trace.get(), ExecutionStage::BackendForward);
-                    logits = &ModelBackend().ForwardDecodeBatch(context, caches, slot.tokenIds.data_as<int>());
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                                  std::is_same_v<Backend, Qwen35HybridBackend>) {
+                        logits = &ModelBackend().ForwardDecodeBatch(context, caches, slot.tokenIds.data_as<int>(), tokens.data());
+                    } else {
+                        logits = &ModelBackend().ForwardDecodeBatch(context, caches, slot.tokenIds.data_as<int>());
+                    }
                     submitted.Complete();
+                }
+                if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                    for (auto* member : members) {
+                        if (member->mtpState) member->mtpState->valid = false;
+                        member->dflash2Valid = false;
+                    }
                 }
                 if (!logits->valid() || logits->dtype() != aila::DType::bf16 ||
                     logits->ndim() != 2 || logits->shape(0) != static_cast<int64_t>(rows.size()) ||
@@ -1132,12 +1197,28 @@ public:
                 if (allGreedyNoCapture) {
                     auto batchSampleFields = fields;
                     ExecutionScope sampled(device.trace.get(), ExecutionStage::Sampling, batchSampleFields);
-                    ops::argmax_rows(context, *logits, VocabSize(),
-                                     static_cast<int>(batchCount), slot.sampledId.data_as<int>());
-                    std::array<int, MaxDecodeBatchSize> sampledIds{};
-                    context.memcpy_d2h(sampledIds.data(), slot.sampledId.data(), batchCount * sizeof(int));
-                    for (size_t i = 0; i < batchCount; ++i) {
-                        results[i].tokenId = sampledIds[i];
+                    bool usedL0Argmax = false;
+                    if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                        std::array<int32_t, MaxDecodeBatchSize> l0Ids{};
+                        if (ModelBackend().ConsumeLastL0ArgmaxRows(static_cast<int>(batchCount), l0Ids.data())) {
+                            for (size_t i = 0; i < batchCount; ++i) results[i].tokenId = l0Ids[i];
+                            usedL0Argmax = true;
+                        }
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
+                        std::array<int32_t, MaxDecodeBatchSize> l0Ids{};
+                        if (ModelBackend().ConsumeLastBatchGraphArgmax(static_cast<int>(batchCount), l0Ids.data())) {
+                            for (size_t i = 0; i < batchCount; ++i) results[i].tokenId = l0Ids[i];
+                            usedL0Argmax = true;
+                        }
+                    }
+                    if (!usedL0Argmax) {
+                        ops::argmax_rows(context, *logits, VocabSize(),
+                                         static_cast<int>(batchCount), slot.sampledId.data_as<int>());
+                        std::array<int, MaxDecodeBatchSize> sampledIds{};
+                        context.memcpy_d2h(sampledIds.data(), slot.sampledId.data(), batchCount * sizeof(int));
+                        for (size_t i = 0; i < batchCount; ++i) {
+                            results[i].tokenId = sampledIds[i];
+                        }
                     }
                     sampled.Complete();
                 } else {

@@ -133,9 +133,9 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         // 6. Qwen3.8-Flash-Next
         {"AILA_Q4E_EXPERT_CACHE_MB", "Qwen3.8-Flash-Next", "int", "0",
          "GPU expert slot pool budget in MiB (0=auto).", ""},
-        {"AILA_Q4E_VRAM_RESERVE_MB", "Qwen3.8-Flash-Next", "int", "1400",
+        {"AILA_Q4E_VRAM_RESERVE_MB", "Qwen3.8-Flash-Next", "int", "1050",
          "VRAM headroom reserved by auto expert cache (MiB).",
-         "Lowering below 1200 MiB risks WDDM paging stalls on 16 GB A770."},
+         "Clamped by live DXGI budget minus 512 MiB driver safety margin; lowering below 800 MiB risks WDDM paging."},
         {"AILA_Q4E_MAX_GPU_SLOTS", "Qwen3.8-Flash-Next", "int", "3456",
          "Max resident expert slots in GPU VRAM (3072 with MTP).", ""},
         {"AILA_Q4E_LM_HEAD_Q8", "Qwen3.8-Flash-Next", "bool", "1",
@@ -277,6 +277,11 @@ bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
     if (key.empty() || key.find('=') != std::string_view::npos) return false;
     return ::setenv(std::string(key).c_str(), std::string(value).c_str(), 1) == 0;
 }
+
+bool UnsetProcessEnvUtf8(std::string_view key) {
+    if (key.empty() || key.find('=') != std::string_view::npos) return false;
+    return ::unsetenv(std::string(key).c_str()) == 0;
+}
 #else
 bool IsScrubbedRuntimeEnvKey(std::string_view key) {
     const std::wstring wkey = Utf8ToWide(key);
@@ -310,6 +315,16 @@ bool SetProcessEnvUtf8(std::string_view key, std::string_view value) {
     const std::wstring wval = Utf8ToWide(value);
     if (!value.empty() && wval.empty()) return false;
     return _wputenv_s(wkey.c_str(), wval.c_str()) == 0;
+}
+
+bool UnsetProcessEnvUtf8(std::string_view key) {
+    if (key.empty() || key.find('=') != std::string_view::npos) return false;
+    const std::wstring wkey = Utf8ToWide(key);
+    if (wkey.empty()) return false;
+    // _wputenv_s with an empty value removes the variable from both the CRT
+    // environ block and the Win32 environment block. SetEnvironmentVariableW
+    // would only update the latter, leaving getenv() readers with a stale value.
+    return _wputenv_s(wkey.c_str(), L"") == 0;
 }
 #endif
 

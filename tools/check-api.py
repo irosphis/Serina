@@ -65,11 +65,13 @@ turns.extend([{"role": "assistant", "content": reply["content"]}, {"role": "user
 follow_up = json.load(chat(turns, max_completion_tokens=context))
 reply = follow_up["choices"][0]["message"]
 assert reply["content"].strip(" 。\n") == "南厅", reply
-if model.get("backend") == "gsq-fast":
+if model.get("backend") in ("gsq-fast", "qwen4exp_nf4"):
     usage = follow_up["usage"]
     cached = usage["prompt_tokens_details"]["cached_tokens"]
     assert first_turn["usage"]["prompt_tokens"] - 4 <= cached < usage["prompt_tokens"], usage
     print(f"追问复用 {cached}/{usage['prompt_tokens']} 个输入词元", flush=True)
+    isolated = json.load(chat(turns, max_tokens=12, user="api-test-independent"))
+    assert not isolated["usage"].get("prompt_tokens_details", {}).get("cached_tokens"), isolated["usage"]
 print("未指定输出上限与按整窗请求的多轮追问通过", flush=True)
 
 
@@ -93,7 +95,7 @@ def check_tools():
     print("函数选择、参数和工具结果回传通过", flush=True)
 
 
-if model.get("backend") in ("gsq-fast", "gsq-arc"):
+if model.get("backend") in ("gsq-fast", "gsq-arc", "qwen4exp_nf4"):
     check_tools()
 
 

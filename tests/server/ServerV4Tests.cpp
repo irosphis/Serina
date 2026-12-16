@@ -4,6 +4,7 @@
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
+#include "server/SystemTelemetry.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -683,6 +684,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
         if (flag == "--cpu-threads") return "4";
         if (flag == "--dflash2-quant") return "nf4";
+        if (flag == "--llm-device-selector" || flag == "--media-device-selector") return "level_zero:0";
+        if (flag == "--process-priority") return "above_normal";
         if (flag == "--default-temperature") return "0.6";
         if (flag == "--max-body-bytes" || flag == "--max-output-bytes" || flag == "--stream-buffer-bytes") return "65536";
         if (flag == "--stream-stall-ms" || flag == "--request-timeout-ms") return "1000";
@@ -762,6 +765,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         Expect(EffectiveMaxBodyBytes(0, 32768) == 2 * 1024 * 1024, "Auto EffectiveMaxBodyBytes gives 2MiB for 32K context");
         Expect(EffectiveMaxBodyBytes(0, 65536) == 4 * 1024 * 1024, "Auto EffectiveMaxBodyBytes scales to 4MiB for 64K context");
         Expect(EffectiveMaxBodyBytes(0, 262144) == 16 * 1024 * 1024, "Auto EffectiveMaxBodyBytes scales to 16MiB for 256K context");
+        Expect(EffectiveMaxBodyBytes(0, 524288) == 32 * 1024 * 1024 && EffectiveMaxBodyBytes(0, 1048576) == 32 * 1024 * 1024,
+               "Auto EffectiveMaxBodyBytes saturates at 32MiB for 512K+ contexts");
         Expect(EffectiveMaxBodyBytes(1048576, 262144) == 1048576, "Explicit EffectiveMaxBodyBytes preserved");
         Expect(EffectiveMaxOutputBytes(0, 512) == 262144, "Auto EffectiveMaxOutputBytes floors at 256KiB");
         Expect(EffectiveMaxOutputBytes(0, 32768) == 8388608, "Auto EffectiveMaxOutputBytes scales at 256B/token (32K -> 8MiB)");
@@ -816,6 +821,63 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     expectErrorContains({"--default-temperature", " 0.6"}, "Invalid --default-temperature", "Whitespace temperature rejected");
     expectErrorContains({"--request-timeout-ms", "500"}, "Invalid --request-timeout-ms", "Sub-second request timeout rejected");
     expectErrorContains({"--request-timeout-ms", "86400001"}, "Invalid --request-timeout-ms", "Above-max request timeout rejected");
+
+    // Extended context ceiling: 1048576 accepted on CLI and in config, 1048577 rejected.
+    {
+        ServerOptions ctxOpts;
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--context=1048576", "--max-new-tokens=1048576", "--mtp-max-context=1048576"}, ctxOpts);
+        Expect(ctxOpts.contextTokens == 1048576 && ctxOpts.maxNewTokens == 1048576 &&
+               ctxOpts.mtpMaxContext == 1048576, "1048576 context ceilings failed");
+
+        PersistentServerConfig ctxCfg;
+        ctxCfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"context":1048576}})"), ctxCfg, 4096, false);
+        Expect(ctxCfg.restartRequired.context == 1048576, "Config patch context=1048576 failed");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"context":1048577}})"), ctxCfg, 4096, false);
+        }, "Config patch context=1048577 must fail");
+    }
+    expectErrorContains({"--context=1048577"}, "Invalid --context", "Above-max context rejected");
+    expectErrorContains({"--max-new-tokens=1048577"}, "Invalid --max-new-tokens", "Above-max max-new-tokens rejected");
+    expectErrorContains({"--mtp-max-context=1048577"}, "Invalid --mtp-max-context", "Above-max mtp-max-context rejected");
+
+    // Per-role device selectors: accept ONEAPI_DEVICE_SELECTOR values, reject whitespace.
+    {
+        ServerOptions selOpts;
+        (void)ParseServerCliArgs(std::vector<std::string>{
+            "--llm-device-selector=level_zero:0;opencl:cpu", "--media-device-selector=level_zero:*;!level_zero:1"}, selOpts);
+        Expect(selOpts.llmDeviceSelector == "level_zero:0;opencl:cpu" &&
+               selOpts.mediaDeviceSelector == "level_zero:*;!level_zero:1", "Per-role device selectors failed");
+        PersistentServerConfig selCfg;
+        selCfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(
+            R"({"restart_required":{"llm_device_selector":"level_zero:0","media_device_selector":"level_zero:1"}})"),
+            selCfg, 4096, false);
+        Expect(selCfg.restartRequired.llmDeviceSelector == "level_zero:0" &&
+               selCfg.restartRequired.mediaDeviceSelector == "level_zero:1",
+               "Config patch device selectors failed");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(
+                R"({"restart_required":{"llm_device_selector":"bad value"}})"), selCfg, 4096, false);
+        }, "Config patch bad llm_device_selector must fail");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(
+                R"({"restart_required":{"media_device_selector":"bad value"}})"), selCfg, 4096, false);
+        }, "Config patch bad media_device_selector must fail");
+        const Json::Value selJson = ToJson(selCfg.restartRequired);
+        Expect(selJson["llm_device_selector"].asString() == "level_zero:0" &&
+               selJson["media_device_selector"].asString() == "level_zero:1",
+               "ToJson device selectors failed");
+        ApplyConfigPatch(ParseStrictConfigJson(
+            R"({"restart_required":{"llm_device_selector":"","media_device_selector":""}})"),
+            selCfg, 4096, false);
+        Expect(selCfg.restartRequired.llmDeviceSelector.empty() &&
+               selCfg.restartRequired.mediaDeviceSelector.empty(),
+               "Empty device selectors must clear to inherit");
+    }
+    expectErrorContains({"--llm-device-selector", "bad value"}, "Invalid --llm-device-selector", "Whitespace llm selector rejected");
+    expectErrorContains({"--media-device-selector=bad value"}, "Invalid --media-device-selector", "Whitespace media selector rejected");
 
     // 3. Test DeriveDefaultModelId across directory shapes.
     Expect(DeriveDefaultModelId(TestPath(LR"(D:\QwenModels\Qwen4-35B-A3B-BNB-NF4)"), "qwen4exp_nf4") == "Qwen4-35B-A3B-BNB-NF4",
@@ -1087,6 +1149,250 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     _wputenv_s(L"AILA_Q4E_MTP_MAX_CONTEXT", L"");
     _wputenv_s(L"AILA_INIT_WARMUP", L"");
     _wputenv_s(L"AILA_INIT_WARMUP_BATCH", L"");
+    _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
+    std::filesystem::remove_all(base, ec);
+}
+
+void TestDFlash2RelativePathResolution() {
+    using namespace aila::server;
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_dflash2_rel_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto dfDir = base / "models" / "Qwen4-35B-A3B-Dflash2";
+    std::filesystem::create_directories(dfDir, ec);
+    const auto expectedDfAbs = std::filesystem::absolute(dfDir).lexically_normal();
+
+    const auto prevCwd = std::filesystem::current_path();
+    struct CwdAndEnvGuard {
+        std::filesystem::path prev;
+        std::filesystem::path baseDir;
+        ~CwdAndEnvGuard() {
+            std::error_code e;
+            std::filesystem::current_path(prev, e);
+            _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
+            _wputenv_s(L"AILA_DFLASH2_QUANT", L"");
+            _wputenv_s(L"AILA_Q4E_SERVER_MTP", L"");
+            _wputenv_s(L"AILA_Q4E_MTP_DRAFT", L"");
+            _wputenv_s(L"AILA_Q4E_VRAM_RESERVE_MB", L"");
+            std::filesystem::remove_all(baseDir, e);
+        }
+    } guard{prevCwd, base};
+
+    std::filesystem::current_path(base);
+    _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
+
+    // 1. CLI --dflash2-model relative path resolves to absolute normalized path
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", "./Qwen4-35B-A3B-BNB-NF4",
+            "--dflash2-model", "./models/Qwen4-35B-A3B-Dflash2",
+            "--config", (base / "none.json").u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        const auto it = opts.env.find("AILA_DFLASH2_MODEL");
+        Expect(it != opts.env.end(), "AILA_DFLASH2_MODEL must be present in resolved options.env");
+        Expect(std::filesystem::u8path(it->second) == expectedDfAbs,
+               "Relative --dflash2-model must resolve to absolute path: got " + it->second);
+        const auto procEnv = ReadProcessEnvUtf8("AILA_DFLASH2_MODEL");
+        Expect(procEnv.has_value() && std::filesystem::u8path(*procEnv) == expectedDfAbs,
+               "Process env AILA_DFLASH2_MODEL must also be updated to absolute path for child workers");
+    }
+
+    // 2. Process env AILA_DFLASH2_MODEL relative path also resolves into options.env as absolute
+    {
+        _wputenv_s(L"AILA_DFLASH2_MODEL", L"models/Qwen4-35B-A3B-Dflash2");
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", "Qwen4-35B-A3B-BNB-NF4",
+            "--config", (base / "none.json").u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        const auto it = opts.env.find("AILA_DFLASH2_MODEL");
+        Expect(it != opts.env.end() && std::filesystem::u8path(it->second) == expectedDfAbs,
+               "Relative env AILA_DFLASH2_MODEL must resolve to absolute path");
+        _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
+    }
+
+    // 3. Non-existent relative --dflash2-model throws immediately at startup validation
+    ExpectThrows([&] {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", "Qwen4-35B-A3B-BNB-NF4",
+            "--dflash2-model", "./models/does-not-exist",
+            "--config", (base / "none.json").u8string()
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+    }, "Missing --dflash2-model directory must fail fast");
+}
+
+void TestTelemetryGpuSelection() {
+    using namespace aila::server;
+    const uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+    // Hybrid RTX 5090 (32 GB) + Intel Arc A770 (16 GB) + Intel UHD 770 (128 MB) + Microsoft Basic Render Driver
+    const std::vector<TelemetryGpuCandidate> hybrid = {
+        {0x10DEu, 32ULL * GiB, false, "NVIDIA GeForce RTX 5090", "luid_0x00000000_0x00010001"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00010002"},
+        {0x8086u, 128ULL * 1024ULL * 1024ULL, false, "Intel(R) UHD Graphics 770", "luid_0x00000000_0x00010003"},
+        {0x1414u, 64ULL * GiB, true, "Microsoft Basic Render Driver", "luid_0x00000000_0x00010004"},
+    };
+    const auto picked = SelectPreferredTelemetryGpuIndex(hybrid);
+    Expect(picked.has_value() && *picked == 1,
+           "Windows telemetry must prefer Intel discrete Arc A770 over higher-VRAM NVIDIA RTX 5090");
+
+    // Intel iGPU + NVIDIA dGPU: still prefer Intel (SYCL/L0 target) over non-Intel
+    const std::vector<TelemetryGpuCandidate> igpuAndNvidia = {
+        {0x10DEu, 32ULL * GiB, false, "NVIDIA GeForce RTX 5090", "luid_0x00000000_0x00010001"},
+        {0x8086u, 128ULL * 1024ULL * 1024ULL, false, "Intel(R) UHD Graphics 770", "luid_0x00000000_0x00010003"},
+    };
+    const auto pickedIgpu = SelectPreferredTelemetryGpuIndex(igpuAndNvidia);
+    Expect(pickedIgpu.has_value() && *pickedIgpu == 1,
+           "Windows telemetry must prefer Intel adapter over non-Intel adapter");
+
+    // Two Intel discrete GPUs: pick higher VRAM by default, or respect LUID/name overrides
+    const std::vector<TelemetryGpuCandidate> dualArc = {
+        {0x8086u, 12ULL * GiB, false, "Intel(R) Arc(TM) B580 Graphics", "luid_0x00000000_0x00020001"},
+        {0x8086u, 16ULL * GiB, false, "Intel(R) Arc(TM) A770 Graphics", "luid_0x00000000_0x00020002"},
+    };
+    Expect(SelectPreferredTelemetryGpuIndex(dualArc) == std::optional<size_t>(1),
+           "Dual Intel discrete GPUs must default to larger dedicated VRAM");
+    Expect(SelectPreferredTelemetryGpuIndex(dualArc, "0x00020001") == std::optional<size_t>(0),
+           "AILA_TELEMETRY_GPU_LUID override must select matching adapter");
+    Expect(SelectPreferredTelemetryGpuIndex(dualArc, "", "b580") == std::optional<size_t>(0),
+           "AILA_TELEMETRY_GPU_NAME override must select matching adapter (case-insensitive)");
+
+    // Non-Intel only fallback: pick largest hardware GPU, never software
+    const std::vector<TelemetryGpuCandidate> nonIntel = {
+        {0x1414u, 64ULL * GiB, true, "Microsoft Basic Render Driver", "luid_0x00000000_0x00030001"},
+        {0x1002u, 8ULL * GiB, false, "AMD Radeon", "luid_0x00000000_0x00030002"},
+        {0x10DEu, 24ULL * GiB, false, "NVIDIA RTX", "luid_0x00000000_0x00030003"},
+    };
+    Expect(SelectPreferredTelemetryGpuIndex(nonIntel) == std::optional<size_t>(2),
+           "Non-Intel fallback must pick largest hardware VRAM and ignore software adapters");
+}
+
+void TestProcessPriorityConfigAndPrecedence() {
+    using namespace aila::server;
+    struct EnvResetGuard {
+        ~EnvResetGuard() { _wputenv_s(L"AILA_SERVER_PRIORITY", L""); }
+    } envResetGuard;
+
+    _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
+
+    // 1. CLI parsing & validation
+    {
+        ServerOptions opts;
+        Expect(opts.processPriority == "normal", "Default processPriority must be normal");
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{"--process-priority", "above_normal"}, opts);
+        Expect(parsed.cliProvided.processPriority && opts.processPriority == "above_normal",
+               "--process-priority above_normal parsing failed");
+    }
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{"--process-priority=high"}, opts);
+        Expect(parsed.cliProvided.processPriority && opts.processPriority == "high",
+               "--process-priority=high parsing failed");
+    }
+    ExpectThrows([&] {
+        ServerOptions opts;
+        (void)ParseServerCliArgs(std::vector<std::string>{"--process-priority", "realtime"}, opts);
+    }, "Invalid --process-priority must throw");
+
+    // 2. ApplyConfigPatch & ToJson roundtrip
+    {
+        PersistentServerConfig cfg;
+        cfg.restartRequired.model = "m";
+        ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"process_priority":"above_normal"}})"),
+                         cfg, 4096, false);
+        Expect(cfg.restartRequired.processPriority == "above_normal", "Config patch process_priority failed");
+        Expect(ToJson(cfg.restartRequired)["process_priority"].asString() == "above_normal",
+               "ToJson process_priority mismatch");
+        ExpectThrows([&] {
+            ApplyConfigPatch(ParseStrictConfigJson(R"({"restart_required":{"process_priority":"idle"}})"),
+                             cfg, 4096, false);
+        }, "Invalid config patch process_priority must throw");
+    }
+
+    // 3. Precedence: CLI > Config > Env (AILA_SERVER_PRIORITY) > Default
+    const auto base = std::filesystem::temp_directory_path() / "aila_v4_priority_test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base, ec);
+    const auto fakeWorker = base / "AilaFakeWorker.exe";
+    { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
+    const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
+    std::filesystem::create_directories(q4Dir, ec);
+    {
+        std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+    }
+    const auto cfgPath = base / "aila-server.json";
+    {
+        PersistentServerConfig diskCfg;
+        diskCfg.restartRequired.model = q4Dir.u8string();
+        diskCfg.restartRequired.backend = "auto";
+        diskCfg.restartRequired.processPriority = "above_normal";
+        SaveConfigFileAtomic(cfgPath, diskCfg);
+    }
+    const auto emptyCfgPath = base / "aila-server-no-priority.json";
+
+    try {
+        // Env > Default when neither CLI nor Config provides process_priority
+        {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(), "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "high", "AILA_SERVER_PRIORITY must apply when CLI and config omit process_priority");
+        }
+        // Config > Env
+        {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "above_normal", "Saved config process_priority must override AILA_SERVER_PRIORITY");
+        }
+        // CLI > Config > Env
+        {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"high");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--config", cfgPath.u8string(), "--process-priority", "normal"
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+            Expect(opts.processPriority == "normal", "CLI --process-priority must override saved config and env");
+        }
+        // Invalid Env throws when fallback is used
+        ExpectThrows([&] {
+            _wputenv_s(L"AILA_SERVER_PRIORITY", L"invalid_level");
+            ServerOptions opts;
+            const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+                "--worker", fakeWorker.u8string(), "--model", q4Dir.u8string(), "--config", emptyCfgPath.u8string()
+            }, opts);
+            ResolveServerStartupOptions(parsed, opts);
+        }, "Invalid AILA_SERVER_PRIORITY must throw");
+        _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
+    } catch (...) {
+        std::filesystem::remove_all(base, ec);
+        throw;
+    }
     std::filesystem::remove_all(base, ec);
 }
 
@@ -1181,6 +1487,9 @@ int main() {
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
+        TestDFlash2RelativePathResolution();
+        TestTelemetryGpuSelection();
+        TestProcessPriorityConfigAndPrecedence();
         TestMultimodalPrefixReuseHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
