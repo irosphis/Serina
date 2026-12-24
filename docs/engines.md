@@ -46,4 +46,4 @@
 
 单卡已完成编译、短文本生成、多轮和长文本检索、CPU 线程与预填充分块调节、MTP 与 DFlash 2 对照。实测与复现步骤见[实测报告](measurements.md)和[使用说明](../README.md)。另已在本机验证 [128K HTTP 服务](phone.md)。
 
-[Aila](https://github.com/Blackwood416/Aila/blob/0.4.1/LICENSE)和 [Strata](https://github.com/Niko1221/Strata/blob/v0.2.30/LICENSE) 根目录均为 MIT。[Aurex 本次查看的提交](https://github.com/Blackwood416/Aurex/tree/2bf313bc19fcb9e22e2b7b07d41be8272e456a5c)根目录未见独立 LICENSE。现阶段把它作为外部依赖，发布含其源码或二进制的版本前另行核实授权。模型和第三方库也需分别核对。
+当前构建使用的 [Aila](https://github.com/Blackwood416/Aila/blob/1050aca95b26a2d8b2c144a972e7fb75e9710198/LICENSE)、[Aurex](https://github.com/Blackwood416/Aurex/blob/d04b20324dc886a540a3b6543ec4f28658764ea1/LICENSE) 和参考的 [Strata](https://github.com/Niko1221/Strata/blob/v0.2.41/LICENSE) 均采用 MIT 许可。Serina 的原创部分和各项依赖的许可范围见[许可说明](../LICENSING.md)。

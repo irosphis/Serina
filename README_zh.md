@@ -293,4 +293,4 @@ pwsh -NoProfile -File tools/package-release.ps1
 - **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — 原生 C++ Jinja 聊天模板引擎
 - **[libsoxr](https://sourceforge.net/projects/soxr/)**（LGPL v2.1）与 **[dr_libs](https://github.com/mackron/dr_libs)** — 音频重采样与解码
 
-详见 [LICENSE](LICENSE)（`third_party/soxr` 遵循 [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)）。
+详见 [Aila MIT LICENSE](docs/third-party/Blackwood416-MIT)（`third_party/soxr` 遵循 [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)）。

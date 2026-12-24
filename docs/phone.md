@@ -6,6 +6,8 @@ NF4 和 GSQ 3.25 共用一个网关。启用 [Tailscale 私网入口](gsq325.md#
 
 ## 接口
 
+将 `SERVER_TAILSCALE_IP` 替换为推理电脑上运行 `tailscale ip -4` 得到的地址。`PHONE_TAILSCALE_IP` 指手机在同一私网中的地址。以下命令和网址中的占位符都需要替换。
+
 - Base URL 为 `http://SERVER_TAILSCALE_IP:8787/v1`，模型 ID 为 `serina`。若更换 Tailscale 地址，请用新地址替换 IP。
 - 服务端本机也可访问 `http://127.0.0.1:8787/v1`。两个地址共用一份模型、一个推理槽位和同一密钥。
 - 新设备需要密钥时，在项目目录执行 `bash serina.sh api-key`，私下复制整行。密钥保存在 `.local/api/key`，权限为 600，已排除在版本控制之外。不要把密钥放进网址或聊天记录。

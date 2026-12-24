@@ -52,6 +52,8 @@ test_think3.py
 .worktrees/
 
 # Local Serina data (only the pinned manifests are tracked under models)
+/.codex-attachments/
+*.bundle
 /models/*
 !/models/*.sizes
 !/models/*.sha256

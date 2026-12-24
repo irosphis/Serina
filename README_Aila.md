@@ -293,4 +293,4 @@ Thanks to everyone whose pull requests have been merged into **Aila**:
 - **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — Native C++ Jinja chat template engine
 - **[libsoxr](https://sourceforge.net/projects/soxr/)** (LGPL v2.1) & **[dr_libs](https://github.com/mackron/dr_libs)** — Audio resampling & decoding
 
-See [LICENSE](LICENSE) for details (`third_party/soxr` retains [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)).
+See [Aila MIT LICENSE](docs/third-party/Blackwood416-MIT) for details (`third_party/soxr` retains [GNU LGPL v2.1](third_party/soxr/COPYING.LGPL)).

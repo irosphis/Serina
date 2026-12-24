@@ -2,14 +2,26 @@
 
 Serina 在 NixOS 上用一张 Intel Arc A770 运行 [Qwen4-35B-A3B BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)。常驻 API 默认使用 256K 上下文，同时处理一个请求，最多保留两段对话缓存，日常生成限速每秒 60 词元。手机和电脑共用同一份模型，支持流式对话、工具调用、可选联网搜索和 MCP。启用自启后，退出 SSH 不影响使用。3.25 位 GSQ 仍可切换使用。
 
-## 本地开发
+## 获取源码
 
-本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，已合入 [Aila 0.4.2 之后的 1050aca](https://github.com/Blackwood416/Aila/commit/1050aca95b26a2d8b2c144a972e7fb75e9710198)，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
+```bash
+git clone https://github.com/irosphis/Serina.git
+cd Serina
+```
+
+第一次使用请按[从头部署 NF4](#从头部署-nf4)准备 Nix、Intel 工具链和权重。仓库只包含源码、补丁和校验清单。NF4 权重约 33.68 GB，初次安装会在本机生成新的 API 密钥。
+
+## 许可与来源
+
+Serina 自研部分采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。该许可证排除 Anthropic 等指定主体，允许其他符合条件的用户商用。原有代码仍适用各自的许可，详见[许可范围与第三方声明](LICENSING.md)。
+
+Serina 基于 [Blackwood416/Aila](https://github.com/Blackwood416/Aila)，从 `0.4.1` 分出，已合入 [1050aca](https://github.com/Blackwood416/Aila/commit/1050aca95b26a2d8b2c144a972e7fb75e9710198)。Aila 和 Aurex 的代码保留 [Blackwood416 的 MIT 许可](docs/third-party/Blackwood416-MIT)。[上游英文说明](README_Aila.md)和[中文说明](README_zh.md)对应原版引擎。
+
+## 本地开发
 
 原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 以 [d04b203](https://github.com/Blackwood416/Aurex/commit/d04b20324dc886a540a3b6543ec4f28658764ea1) 为基线，构建时自动应用[本地 IQ、QSA 和 GDN 算子补丁](tools/aurex/iq.patch)。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
 
 ```bash
-git diff --stat upstream/main..HEAD
 bash serina.sh build
 bash serina.sh test-cpu
 bash serina.sh api-build
@@ -60,7 +72,7 @@ bash serina.sh gsq-enable  # 切回 Vulkan，后端标识 gsq325
 
 在已运行的旧版服务上先执行 `bash serina.sh api-build` 和 `bash serina.sh api` 更新二进制和用户服务，再执行 `bash serina.sh nf4-enable` 切换到 NF4。用 `bash serina.sh gsq-status` 核对在线模型为 `qwen4exp_nf4`、窗口为 `262144`。
 
-手机和桌面客户端共用同一个 OpenAI 兼容接口。保持电脑开机、唤醒，远程设备接入同一 Tailscale 网络即可。已有客户端沿用旧密钥，不需要重复启动服务。
+手机和桌面客户端共用同一个 OpenAI 兼容接口。将 `SERVER_TAILSCALE_IP` 换成推理电脑上运行 `tailscale ip -4` 得到的地址。保持电脑开机、唤醒，远程设备接入同一 Tailscale 网络即可。已有客户端沿用旧密钥，不需要重复启动服务。
 
 | 设置 | 值 |
 | --- | --- |
@@ -128,11 +140,11 @@ bash serina.sh api
 - `probe` 应列出 Level Zero A770。本机是 `0000:03:00.0`，设备选择器为 `level_zero:0`。如设备顺序发生变化，核对 `SERINA_PCI` 与 `ONEAPI_DEVICE_SELECTOR`。
 - `build` 读取本仓库源码并获取固定版本的 Aurex，针对 DG2 预编译，默认并行 3 个任务，`SERINA_JOBS` 可调整。`test` 构建并运行聊天解析、BNB NF4 线性层、Qwen4 GPU 算子三组测试。
 - `fetch` 从魔搭[固定修订](https://www.modelscope.cn/api/v1/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4/repo/files?Recursive=true&Revision=0bec574add582665cf9178a23bf3840136a170ad)下载 33 个权重分片及 11 个配套文件，共 33.68 GB。默认 8 路并发，支持 `SERINA_DOWNLOAD_JOBS`。中断后用同一命令续传 `.part`。另开终端执行 `bash serina.sh status` 可以查看进度和 10 秒速度估算。
-- 可选的 [DFlash 2](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) 辅助模型通过 `bash serina.sh fetch-draft` 获取。它占 790 MB，放在 `models/draft`。这台机器已经下载并通过校验。命令行默认使用内置多词预测，常驻 NF4 API 采用常规逐词生成。
+- 可选的 [DFlash 2](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) 辅助模型通过 `bash serina.sh fetch-draft` 获取。它占 790 MB，放在 `models/draft`。命令行默认使用内置多词预测，常驻 NF4 API 采用常规逐词生成。
 - 模型默认放在 `models/weights`。已有同版文件时，可先设置 `export SERINA_MODEL_DIR="/已有模型目录"`，跳过下载。`verify` 按 [SHA-256 清单](models/qwen4-nf4.sha256) 逐文件核对，若辅助模型已下载，会一并校验。成功时没有输出。启动时只核对所选模型文件长度。
 - `smoke` 的算术题应答 42。`check` 依次检查算术、中文提取、多轮记忆和长文本检索。预期依次为 63、周六和北厅、周三、KJ-7826。两者都要核对实际回答，进程退出码只反映运行状态。
 
-部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。`api-build` 同时准备共享 Python 网关，NF4 无需安装 Vulkan 引擎或下载 GGUF。首次部署只监听本机。需要手机访问时，在项目目录执行 `touch .local/api/gsq-tailscale`。这个开关由所有后端共用，本机已启用。首次安装后不需要再登录电脑启动 API。
+部署常驻 API 还需要 systemd 用户管理器、loginctl、iproute2 和 Tailscale。`api-build` 同时准备共享 Python 网关，NF4 无需安装 Vulkan 引擎或下载 GGUF。首次部署只监听本机。需要手机访问时，安装后在项目目录执行 `touch .local/api/gsq-tailscale`。这个开关由所有后端共用。首次安装后不需要再登录电脑启动 API。
 
 ## 命令行参数
 
