@@ -16,6 +16,9 @@
 #include <utility>
 #include <vector>
 
+// This standalone fixture omits ModelSpec.cpp, which normally owns the CLI override.
+namespace aila::env { bool g_kv_quant_override = false; }
+
 namespace {
 
 namespace wire = aila::ipc::v2;

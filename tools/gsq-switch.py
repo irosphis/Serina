@@ -126,7 +126,7 @@ def health(target, smoke=False):
         raise RuntimeError("Backend or context mismatch")
     if target == "nf4":
         context = model.get("context_length")
-        if context not in (32768, 65536, 131072, 262144) or model.get("max_completion_tokens") != context - 1:
+        if context not in (32768, 65536, 131072, 262144, 524288) or model.get("max_completion_tokens") != context - 1:
             raise RuntimeError("Unexpected NF4 window or completion limit")
     if target == "gsq-fast" and model.get("xmx_prefill", False) != (CONFIG / "gsq-xmx").is_file():
         raise RuntimeError("Unexpected XMX prefill mode")

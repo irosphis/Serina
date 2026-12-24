@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aila::runtime {
@@ -64,6 +65,8 @@ struct InferenceClientOptions {
     std::chrono::milliseconds handshakeTimeout{2000};
     std::chrono::milliseconds commandTimeout{30000};
     std::chrono::milliseconds shutdownTimeout{10000};
+    // Per-child environment overrides applied when launching the isolated Worker.
+    std::vector<std::pair<std::string, std::string>> environmentOverrides;
 };
 
 struct InferenceModelOptions {
@@ -204,6 +207,9 @@ public:
     // Maximum images per request supported by the negotiated Worker capabilities.
     // Older workers advertising only vision_chat_v1 remain capped at kLegacyMaxVisionImages (8).
     uint32_t MaxVisionImages() const noexcept;
+    bool SupportsStateTransfer() const noexcept;
+    // Optional session_state_transfer_v1: release a previously exported shared-memory transfer.
+    void ReleaseTransfer(std::string transferKey, std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     // Bounded by limits.maxLogQueueBytes. Overflow drops new logs, never token
     // events. Poll with zero; queued logs remain readable after Shutdown/fault.
     InferenceLogReadResult ReadLog(std::chrono::milliseconds timeout);
@@ -272,6 +278,11 @@ public:
     wire::VisionEncodeInfo EncodeVision(std::vector<std::string> imagePaths,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     wire::SessionInfo ApplyVision(std::vector<int32_t> promptIds,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    // Optional session_state_transfer_v1: export/import Session KV/GDN state via named shared memory.
+    wire::StateTransferInfo ExportState(std::string transferKey,
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    wire::SessionInfo ImportState(std::string transferKey, uint64_t transferBytes,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     void Release() noexcept;
 

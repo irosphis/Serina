@@ -10,7 +10,7 @@
 
 Serina builds this fork directly with the oneAPI toolchain on NixOS. The native runtime supports both the original BNB NF4 model and the pinned GSQ-RCO GGUF via separate entry points. The [GSQ service](gsq325.md) offers Vulkan and native Arc backends. The upstream NF4 architecture and speed tables further below refer to the original engine.
 
-With the 40-layer 35B geometry, the 10 full-attention layers have 2 KV heads with 256 elements each. INT8 K and V use one FP32 scale per head. The full host KV payload is 1,300 MiB at 128K and 2,600 MiB at 256K. With 16,384 resident tokens and compressed indexer keys, growth on device in the session planner is 80 MiB for compressed keys and 1.25 MiB for block maps. This excludes weights, temporary buffers, the driver and additional sessions. [SessionMemoryTests](../tests/inference/SessionMemoryTests.cpp) checks the plan without allocating a model. The NF4 launcher retains 128K by default. The 256K option is covered by request-budget and memory tests only.
+With the 40-layer 35B geometry, the 10 full-attention layers have 2 KV heads with 256 elements each. INT8 K and V use one FP32 scale per head. The full host KV payload per session is 1,300 MiB at 128K, 2,600 MiB at 256K and 5,200 MiB at 512K. With 16,384 resident tokens and compressed indexer keys, each additional 128K costs 80 MiB on device for compressed keys and 1.25 MiB for block maps. This excludes weights, temporary buffers, the driver and additional sessions. [SessionMemoryTests](../tests/inference/SessionMemoryTests.cpp) checks the plan without allocating a model. The NF4 API defaults to 256K. See the [real-model results](#serina-nf4-service-on-the-a770) below.
 
 The [pinned GSQ-RCO files](../tools/gsq.lock) contain 911 tensors in the first shard and one Q8_0 table of shape 128 × 160003584 in the second shard. The first shard uses 13 tensor encodings. Across the 40 decoder layers, the 120 routed-expert tensors excluding MTP are distributed as follows.
 
@@ -236,6 +236,31 @@ A real 2115-token retrieval prompt put the code word 蓝鲸 before 2056 repetiti
 
 ### Serina NF4 service on the A770
 
+The Linux fork integrates [Aila 1050aca](https://github.com/Blackwood416/Aila/commit/1050aca95b26a2d8b2c144a972e7fb75e9710198) and [Aurex d04b203](https://github.com/Blackwood416/Aurex/commit/d04b20324dc886a540a3b6543ec4f28658764ea1). The [Aurex patch](../tools/aurex/iq.patch) includes the local GSQ kernels, the QSA XMX block scorer from Aila and a GDN scratch fix. The scorer runs on the original in-order queue. Aila owns block selection, buffer allocation, offload and session lifetime. The server keeps two reusable prefixes with a single active request and one GPU-resident session at 256K. The gateway maps the optional user ID to a cache key. Both routing estimates and leases compare that key before allowing reuse.
+
+**Single A770, Ryzen 9 9955HX, 30.5 GiB RAM, 2026-12-24.** The NF4 gateway used 8 CPU expert threads, INT8 KV, 8192-token chunks, a 16384-token device KV pool, 1800 MiB of reserved headroom, ordinary decoding and a 60 token/s cap. The Linux scheduler chose CPU placement. Warmup was enabled. These are individual runs unless marked median.
+
+| Measurement | Result |
+| --- | --- |
+| Median of three 384-token Chinese replies | 0.402 s to first content, 59.95 tokens/s |
+| 260086-token inventory retrieval | 149.899 s to first content, 14 SSE keepalives, all three codes in order |
+| 260128-token follow-up | 260104 reused, 0.891 s to first content, correct file number |
+| Active samples across the API checks, speed and 256K retrieval | 142.4 W mean board power, 73 °C peak GPU, 14297 MiB peak GPU residency, 15258 MiB minimum available RAM, no thermal throttle |
+
+The 256K input uses the same generator and seed as the earlier measurement below. The 38.9% wait reduction compares complete deployments across dates. It cannot be assigned to any single change. A separate back-to-back short prefill check used the same repeated English sentence, 12288-token window, 8192-token chunk and one output token. The previous binary took 3522.51 ms for 7779 input tokens, the merged binary 3501.95 ms for 7776. The tokenizer fix changes the boundary at trailing whitespace.
+
+**Cache A/B.** Feed the inventory generator 51 groups with seed 2718 and 112 groups with seed 4687, insert two short arithmetic turns and ask for the latter file number. With CPU pinning enabled and automatic KV pool sizing, one cache took 9.148 s to first content and reused zero tokens. Two caches took 0.408 s and reused 18038 of 18062. Peak residency was 14032 and 14031 MiB respectively. Each extra 256K cache can consume 2600 MiB of host KV plus suspended state. With two caches the automatic device pool was 8208 tokens. Disabling pinning alone yielded 0.398 s in this test. The launcher keeps the previous 16384-token device pool and leaves single-card CPU scheduling to Linux. The combined settings reached the daily cap on the speed test. These runs do not isolate a pinning benefit.
+
+**Optional 512K.** The single-card gateway uses one cached session and skips the unused vision encoder for this text-only window. A first startup with vision crossed the measurement harness's 1 GiB system swap-growth guard and stopped. The second startup with vision disabled passed the same guard. The system page cache also differed between starts. One 524288-token host mirror needs 5200 MiB, with 16384 device-resident KV positions in this run. `python3 -I tools/check-long.py --512k` retrieved all three codes in order at 518667 input tokens. First content took 356.483 s with 35 keepalives. The 518709-token follow-up reused 518685 tokens and returned the file number in 1.421 s. Active samples across the short API checks and long pair averaged 138.3 W. The GPU reached 74 °C and 14527 MiB, with at least 12773 MiB of host memory available. Both window tests had zero sampled thermal or PL1 throttle flags. They cover synthetic retrieval and continuation only.
+
+**Aurex verification.** On this DG2 toolchain, replacing the private 128-float state column with a second coalesced read eliminated 8192 B of reported private storage in the auxiliary BF16 GDN graph kernel. The existing four-step hybrid test still matched eager logits bitwise. Median replay of the full hybrid fixture went from 139.76 to 136.93 microseconds (two sets of seven batches of 512 replays per variant in ABBA order). This measurement describes the operator test fixture only. All 460 kernel diagnostic entries in the final Aurex CTest run reported zero spills and zero private memory.
+
+**Pipeline verification.** `bash serina.sh test-pp` records one stage, then runs 20+20 layers on the same physical GPU. A first comparison used unequal chunk boundaries and 1700 vs 850+850 expert slots. The global ranking placed 835 of those first 1700 experts on the first half, so the two runs used different CPU/GPU paths. They disagreed. The paired fixture now uses 256-token chunks in both arms, with the first 4000 experts split evenly at layer 20. All 76 greedy tokens matched across ordinary, truncate, two batch rows and long-prefill checks. Prefill, replay and long-prefill maximum absolute logit differences were zero. The first two decode steps differed by up to 0.078125 and 0.06640625. This checks virtual PP, with no physical dual-GPU throughput claim.
+
+**Tool parsing.** The server follows the cases from Strata [6a134bc](https://github.com/Niko1221/Strata/commit/6a134bcc2f8c13b3f65e763760048d2979803d02) and [18c528b](https://github.com/Niko1221/Strata/commit/18c528b4f22ba23bf030bdb1d7986595e127cf52) using the local C++ codec. Bare XML parameters need unique declared names, required fields, basic type checks and a real outer closing tag. Recovery from an unclosed reasoning suffix additionally requires a named or mandatory tool choice and a natural stop. The model can return a proposed function call. The client decides whether to execute it.
+
+#### Earlier NF4 measurements
+
 On 2026-12-16 the Linux service used Aila through `817fafa`, one 40-layer Qwen4-35B-A3B BNB NF4 worker, INT8 KV, 262,144 total tokens, 8 CPU expert threads, 8,192 input tokens per scheduler step and a shared 60 token/s output cap. The Python gateway uses a private AilaServer process and supports the same text, tools, reasoning, search and MCP entry points as the native GSQ service. A change of OpenAI `user` resets the single prefix. Unchanged text can reuse cached blocks after a disconnect. A restart discards the cache.
 
 Using the same 8,192-token inventory prompt on the merged engine with MTP, raising the input chunk from 4,096 to 8,192 reduced time to first content from 4.65 to 4.07 seconds. With BF16 hyper-connection projections and the 1,800 MiB memory reserve, the 37-token prompt took 0.35 s with ordinary generation and 0.38 s with MTP. The uncached 17,873-token input took 9.10 and 9.29 s respectively. Ordinary generation reached 59.82 tokens/s over the 64-token reply and MTP reached 58.05. The API therefore uses ordinary decode. The CLI retains its separate acceleration selector.
@@ -283,7 +308,7 @@ Both runs passed the five-token budget check and matched all 16 continuation tok
 | CPU | Intel Xeon E5-2696 v3 (18C / 18T, AVX2) |
 | Host RAM | 64 GiB quad-channel DDR3-1866 (~45–52 GB/s sustained) |
 | Toolchain | Intel oneAPI 2026.2 (`icx-cl 2026.2.0`, oneDNN 3.13.2, oneTBB 2023.2, SYCL / Level Zero 1.33.1, DG2 AOT `-fno-sycl-rdc` via `build.ps1 -Profile Dev-AOT|Release`), MSVC |
-| Checkpoint | `D:\QwenModels\Qwen3.8-Flash-Next-BNB-NF4-v2` (bitsandbytes NF4 with nested block-256 absmax) |
+| Checkpoint | `<MODEL_DIR> (e.g. ./models/Qwen4-35B-A3B-BNB-NF4 or Qwen3.8-Flash-Next-BNB-NF4)` (bitsandbytes NF4 with nested block-256 absmax) |
 
 Model geometry (`qwen4_exp`):
 

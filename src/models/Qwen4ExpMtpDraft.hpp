@@ -28,6 +28,8 @@ public:
     static constexpr int kMtpBatchEmbedTile = 512;
     static constexpr int kMtpStreamResidentTokens = 16384;
     struct State {
+        uint64_t state_id = 0;
+        uint64_t buffer_gen = 0;
         Qwen4ExpLayerCache cache;
         int capacity = 0;
         int kv_host_allocated_tokens = 0;
@@ -64,8 +66,10 @@ public:
     void StepBatchKvOnly(State& state, const sycl::ext::oneapi::bfloat16* hidden,
                          const int* tokens, int count, int startPosition);
     bool TryCopyHiddenL0Async(sycl::ext::oneapi::bfloat16* dst,
-                              const sycl::ext::oneapi::bfloat16* src, size_t elems);
+                              const sycl::ext::oneapi::bfloat16* src, size_t elems,
+                              uint64_t state_id = 0);
     void FlushAsyncL0Kv();
+    void InvalidateState(uint64_t state_id) noexcept;
     bool LastStepUsedL0() const noexcept;
     int NumExpertSlots() const noexcept { return num_slots_; }
 
@@ -185,6 +189,9 @@ private:
     std::unique_ptr<L0DraftCache> l0_cache_;
     aurex::MoeNf4NestedSlotDesc* d_draft_slots_ = nullptr;
     int32_t* d_draft_slot_map_ = nullptr;
+    std::vector<aurex::MoeNf4NestedSlotDesc> h_draft_slots_;
+    std::vector<int32_t> h_draft_slot_map_;
+    bool draft_slot_map_dirty_ = false;
     bool TryStepL0(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
                    int position, bool kvOnly,
                    void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
@@ -210,4 +217,6 @@ private:
     std::array<int, kMaxDraftPendingSwaps> pendingSwapExperts_{};
     sycl::event pendingSwapEvent_{};
     void CompletePendingDraftSwaps();
+    void ScheduleDraftSwaps(const std::vector<bool>& used_slot,
+                            const std::array<bool, kMaxMtpExperts>& resident_expert);
 };

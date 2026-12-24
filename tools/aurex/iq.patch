@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..23791acb1d17a33f18b4572e94ca6b60151d4613 100644
+index 05a433eb9595e32973e657558b915ce9dd8b2d2d..907084804b67213110d2fd71e3705990f631a0e2 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -79,12 +79,15 @@ add_library(aurex STATIC
+@@ -88,12 +88,16 @@ add_library(aurex STATIC
      src/kernels/gemm_ext_bf16.cpp
      src/kernels/gemm_int8.cpp
      src/kernels/domain1_ops.cpp
@@ -15,10 +15,11 @@ index 19f6c7f5a58add1e2a19dfda48a1249776728a0e..23791acb1d17a33f18b4572e94ca6b60
      src/kernels/ops_fp16.cpp
      src/kernels/moe_quant_ops.cpp
 +    src/kernels/iq_xmx.cpp
++    src/kernels/qsa_block_scores.cpp
      src/kernels/sdpa_bf16.cpp
      src/kernels/quant_int4_nf4.cpp
      src/kernels/quant_nf4_gemm.cpp
-@@ -208,6 +211,10 @@ if(AUREX_BUILD_TESTS)
+@@ -217,6 +221,10 @@ if(AUREX_BUILD_TESTS)
      target_link_libraries(test_fp16 PRIVATE Aurex::aurex)
      add_test(NAME aurex_fp16_tests COMMAND test_fp16)
  
@@ -220,6 +221,22 @@ index 0000000000000000000000000000000000000000..ad7a0f177becb8feb2bad7c4caef14eb
 +std::string append_gemv_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 +                               const TensorView& A, const TensorView& x, const TensorView& y);
 +} // namespace detail
++} // namespace aurex
+diff --git a/include/aurex/ops_qsa.hpp b/include/aurex/ops_qsa.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6a000a75104a8ae050dfeda552522f85ef403dc
+--- /dev/null
++++ b/include/aurex/ops_qsa.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++#include "aurex/context.hpp"
++
++namespace aurex {
++// Q [queries,4,128], K [blocks,128], output [queries,blocks]. The caller
++// supplies device buffers and an in-order queue for sparse prefill.
++void qsa_block_scores_xmx(sycl::queue& queue, const bf16* q_ptr, const bf16* comp_k_ptr,
++                          float* scores_ptr, int query_count, int max_complete_blocks,
++                          int compress_ratio, int start_pos);
 +} // namespace aurex
 diff --git a/src/kernels/gguf_gemv.cpp b/src/kernels/gguf_gemv.cpp
 new file mode 100644
@@ -1299,6 +1316,69 @@ index 0000000000000000000000000000000000000000..1365f7a4f5a6c5c89dfbd7a30e99e697
 +    append<Router>(*this, "gsq_router", 1, 256, s, logits, r, stride, gate, shared);
 +}
 +} // namespace aurex::gsq
+diff --git a/src/kernels/hybrid_decode_ops.cpp b/src/kernels/hybrid_decode_ops.cpp
+index 8b7b4339a93057d1dd47bfeb2fab92b1199128e7..fc7b2950799fda4781194be39cc8699a085fb2d8 100644
+--- a/src/kernels/hybrid_decode_ops.cpp
++++ b/src/kernels/hybrid_decode_ops.cpp
+@@ -380,40 +380,33 @@ struct GdnDecodeBf16Kernel {
+         const float decay = slm.head_params[1];
+ 
+         const int dv = lid;
+-        float s_col[head_dim];
++        // Each lane owns its state column. Re-read the coalesced values for
++        // the update instead of spilling a 128-float private array per lane.
+         float acc = 0.0f;
+         for (int j = 0; j < head_dim; j += 8) {
+             const size_t b = static_cast<size_t>(j) * head_dim + dv;
+-            s_col[j + 0] = S[b + 0 * head_dim];
+-            s_col[j + 1] = S[b + 1 * head_dim];
+-            s_col[j + 2] = S[b + 2 * head_dim];
+-            s_col[j + 3] = S[b + 3 * head_dim];
+-            s_col[j + 4] = S[b + 4 * head_dim];
+-            s_col[j + 5] = S[b + 5 * head_dim];
+-            s_col[j + 6] = S[b + 6 * head_dim];
+-            s_col[j + 7] = S[b + 7 * head_dim];
+-            acc += s_col[j + 0] * decay * slm.k_local[j + 0] +
+-                   s_col[j + 1] * decay * slm.k_local[j + 1] +
+-                   s_col[j + 2] * decay * slm.k_local[j + 2] +
+-                   s_col[j + 3] * decay * slm.k_local[j + 3] +
+-                   s_col[j + 4] * decay * slm.k_local[j + 4] +
+-                   s_col[j + 5] * decay * slm.k_local[j + 5] +
+-                   s_col[j + 6] * decay * slm.k_local[j + 6] +
+-                   s_col[j + 7] * decay * slm.k_local[j + 7];
++            acc += S[b + 0 * head_dim] * decay * slm.k_local[j + 0] +
++                   S[b + 1 * head_dim] * decay * slm.k_local[j + 1] +
++                   S[b + 2 * head_dim] * decay * slm.k_local[j + 2] +
++                   S[b + 3 * head_dim] * decay * slm.k_local[j + 3] +
++                   S[b + 4 * head_dim] * decay * slm.k_local[j + 4] +
++                   S[b + 5 * head_dim] * decay * slm.k_local[j + 5] +
++                   S[b + 6 * head_dim] * decay * slm.k_local[j + 6] +
++                   S[b + 7 * head_dim] * decay * slm.k_local[j + 7];
+         }
+ 
+         const float dval = (v_reg - acc) * beta;
+         float out_v = 0.0f;
+         for (int j = 0; j < head_dim; j += 8) {
+             const size_t b = static_cast<size_t>(j) * head_dim + dv;
+-            const float sv0 = s_col[j + 0] * decay + slm.k_local[j + 0] * dval;
+-            const float sv1 = s_col[j + 1] * decay + slm.k_local[j + 1] * dval;
+-            const float sv2 = s_col[j + 2] * decay + slm.k_local[j + 2] * dval;
+-            const float sv3 = s_col[j + 3] * decay + slm.k_local[j + 3] * dval;
+-            const float sv4 = s_col[j + 4] * decay + slm.k_local[j + 4] * dval;
+-            const float sv5 = s_col[j + 5] * decay + slm.k_local[j + 5] * dval;
+-            const float sv6 = s_col[j + 6] * decay + slm.k_local[j + 6] * dval;
+-            const float sv7 = s_col[j + 7] * decay + slm.k_local[j + 7] * dval;
++            const float sv0 = S[b + 0 * head_dim] * decay + slm.k_local[j + 0] * dval;
++            const float sv1 = S[b + 1 * head_dim] * decay + slm.k_local[j + 1] * dval;
++            const float sv2 = S[b + 2 * head_dim] * decay + slm.k_local[j + 2] * dval;
++            const float sv3 = S[b + 3 * head_dim] * decay + slm.k_local[j + 3] * dval;
++            const float sv4 = S[b + 4 * head_dim] * decay + slm.k_local[j + 4] * dval;
++            const float sv5 = S[b + 5 * head_dim] * decay + slm.k_local[j + 5] * dval;
++            const float sv6 = S[b + 6 * head_dim] * decay + slm.k_local[j + 6] * dval;
++            const float sv7 = S[b + 7 * head_dim] * decay + slm.k_local[j + 7] * dval;
+             S[b + 0 * head_dim] = sv0;
+             S[b + 1 * head_dim] = sv1;
+             S[b + 2 * head_dim] = sv2;
 diff --git a/src/kernels/iq_xmx.cpp b/src/kernels/iq_xmx.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..368a10da2373d213897f7aad4c0804f1b002fb8b
@@ -1937,6 +2017,357 @@ index 0000000000000000000000000000000000000000..368a10da2373d213897f7aad4c0804f1
 +    barrier();
 +}
 +} // namespace gsq
++} // namespace aurex
+diff --git a/src/kernels/qsa_block_scores.cpp b/src/kernels/qsa_block_scores.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..62c05ccf45c9caf6c18d522a20479965f3816087
+--- /dev/null
++++ b/src/kernels/qsa_block_scores.cpp
+@@ -0,0 +1,345 @@
++// Adapted from Aila dd7eadf, Copyright (c) 2026 Blackwood416 (MIT).
++#include "aurex/ops_qsa.hpp"
++#include <sycl/ext/intel/esimd.hpp>
++#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
++
++namespace aurex {
++void qsa_block_scores_xmx(sycl::queue& queue, const bf16* q_ptr, const bf16* comp_k_ptr,
++                          float* scores_ptr, int query_count, int max_complete_blocks,
++                          int compress_ratio, int start_pos) {
++    constexpr float inv_sqrt_d = 0.08838834764831845f;
++    // ESIMD XMX dpas<8, 8, float> kernel with b_tile-outer L2 reuse & 64B cache-line loads:
++    //   - kQTile=8  (query_count <= 8):  4x4=16 threads, 1 M-tile x 2 N-tiles, 8KB Q + 4KB K
++    //   - kQTile=32 (query_count > 8):   8x4=32 threads, 2 M-tiles x 2 N-tiles (4 accs),
++    //     streamed K_step=32 (8KB Q_step + 4KB K_step = 12KB SLM, 4 iters, 64B cache-line loads!)
++    auto launch_xmx_small = [&]() {
++        namespace esimd = sycl::ext::intel::esimd;
++        constexpr int kQTile = 8;
++        constexpr int kThreadsM = 4;
++        constexpr int kThreadsN = 4;
++        constexpr int kWg = 16;
++        constexpr int kBTile = 64;
++        constexpr int kQSlmBytes = 8 * kThreadsM * 128 * 2; // 8 KB
++        constexpr int kKSlmOff = kQSlmBytes;
++        constexpr int kSlmTotalBytes = kQSlmBytes + 2 * 8 * 128 * 2; // 12 KB
++
++        const int block_tiles = (max_complete_blocks + kBTile - 1) / kBTile;
++        const int query_tiles = (query_count + kQTile - 1) / kQTile;
++        const uint32_t* ck32_ptr = reinterpret_cast<const uint32_t*>(comp_k_ptr);
++        const float inv_d = inv_sqrt_d;
++        constexpr esimd::properties props_ck{
++            esimd::alignment<64>,
++            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
++            esimd::cache_hint_L2<esimd::cache_hint::cached>};
++
++        queue.submit([&](sycl::handler& cgh) {
++            cgh.parallel_for(
++                sycl::nd_range<1>(static_cast<size_t>(query_tiles) * block_tiles * kWg, kWg),
++                [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
++                    esimd::slm_init<kSlmTotalBytes>();
++                    const int group = static_cast<int>(item.get_group(0));
++                    const int b_tile = group / query_tiles;
++                    const int q_tile = group - b_tile * query_tiles;
++                    const int tid = static_cast<int>(item.get_local_linear_id());
++                    const int tm = tid >> 2;
++                    const int tn = tid & 3;
++
++                    const int q_start = q_tile * kQTile;
++                    const int q_cnt = (query_count - q_start) < kQTile ? (query_count - q_start) : kQTile;
++                    const int b_tile_start = b_tile * kBTile;
++                    const int tile_max_vis = (start_pos + q_start + q_cnt) / compress_ratio;
++
++                    if (b_tile_start >= tile_max_vis) {
++                        const int b0 = b_tile_start + tn * 16;
++                        const int q0 = q_start + tm * 2;
++                        for (int dq = 0; dq < 2; ++dq) {
++                            const int q = q0 + dq;
++                            if (q >= query_count) continue;
++                            float* dst = scores_ptr + static_cast<size_t>(q) * max_complete_blocks + b0;
++                            if (b0 + 16 <= max_complete_blocks && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
++                                esimd::block_store<float, 16>(dst, esimd::simd<float, 16>(-1e30f));
++                            } else {
++                                for (int u = 0; u < 16 && b0 + u < max_complete_blocks; ++u) dst[u] = -1e30f;
++                            }
++                        }
++                        return;
++                    }
++
++                    #pragma unroll
++                    for (int r = 0; r < 2; ++r) {
++                        const int row_local = tid * 2 + r;
++                        const int q_local = row_local >> 2;
++                        const int m_tile = row_local >> 3;
++                        const int r_in_m = row_local & 7;
++                        const int q_abs = q_start + q_local;
++                        const bf16* q_src = q_ptr + static_cast<size_t>(q_abs) * 512u + (row_local & 3) * 128;
++                        #pragma unroll
++                        for (int ks = 0; ks < 8; ++ks) {
++                            esimd::simd<bf16, 16> qv(bf16(0.0f));
++                            if (q_abs < query_count) qv = esimd::block_load<bf16, 16>(q_src + ks * 16);
++                            esimd::slm_block_store<bf16, 16>(
++                                static_cast<uint32_t>(((ks * kThreadsM + m_tile) * 128 + r_in_m * 16) * 2), qv);
++                        }
++                    }
++
++                    esimd::simd<float, 64> acc0(0.0f);
++                    esimd::simd<float, 64> acc1(0.0f);
++
++                    // 16 threads: pack 8 N-tiles x 2 sub_k = 16 tiles using 64B cache-line loads (2 threads per N-tile: tid<8 loads 64B!)
++                    const int pack_nt = tid & 7;
++                    const int pack_half = tid >> 3; // 0: blocks 0..3, 1: blocks 4..7 (each loads 4 rows x 64B = 4 full cache lines!)
++                    const int pack_b0 = b_tile_start + pack_nt * 8 + pack_half * 4;
++
++                    #pragma unroll
++                    for (int ki = 0; ki < 4; ++ki) {
++                        const int ks_base = ki * 2;
++                        const int kpair0 = ks_base * 8; // 16 uint32 = 64 bytes = 1 full cache line!
++                        esimd::simd<uint32_t, 64> b0_v(0u), b1_v(0u);
++                        // Load 4 rows x 16 dwords (64B each), split into ks_base+0 and ks_base+1
++                        if (pack_half == 0) {
++                            // Only need 8 threads? Better: tid 0..7 packs all 8 rows for BOTH sk=0 & sk=1 using 64B loads!
++                            #pragma unroll
++                            for (int n = 0; n < 8; ++n) {
++                                const int bn = b_tile_start + pack_nt * 8 + n;
++                                if (bn < max_complete_blocks) {
++                                    esimd::simd<uint32_t, 16> line = esimd::block_load<uint32_t, 16>(
++                                        ck32_ptr + static_cast<size_t>(bn) * 64u + kpair0, props_ck);
++                                    b0_v.template select<8, 8>(n) = line.template select<8, 1>(0);
++                                    b1_v.template select<8, 8>(n) = line.template select<8, 1>(8);
++                                }
++                            }
++                            esimd::slm_block_store<uint32_t, 64>(static_cast<uint32_t>(kKSlmOff + (0 * 8 + pack_nt) * 256), b0_v);
++                            esimd::slm_block_store<uint32_t, 64>(static_cast<uint32_t>(kKSlmOff + (1 * 8 + pack_nt) * 256), b1_v);
++                        }
++                        esimd::barrier();
++
++                        #pragma unroll
++                        for (int sk = 0; sk < 2; ++sk) {
++                            const int ks = ks_base + sk;
++                            esimd::simd<bf16, 128> a_op = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>((ks * kThreadsM + tm) * 256));
++                            esimd::simd<bf16, 128> b_op0 = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2) * 256));
++                            esimd::simd<bf16, 128> b_op1 = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2 + 1) * 256));
++                            acc0 = esimd::xmx::dpas<8, 8, float>(acc0, b_op0, a_op);
++                            acc1 = esimd::xmx::dpas<8, 8, float>(acc1, b_op1, a_op);
++                        }
++                        if (ki + 1 < 4) esimd::barrier();
++                    }
++
++                    const int b0 = b_tile_start + tn * 16;
++                    const int b1 = b0 + 8;
++                    auto relu8 = [](esimd::simd<float, 8> v) SYCL_ESIMD_FUNCTION {
++                        v.merge(0.0f, v < 0.0f);
++                        return v;
++                    };
++                    auto store_q = [&](int q_abs, int base_row_off) SYCL_ESIMD_FUNCTION {
++                        if (q_abs >= query_count) return;
++                        const int num_vis = (start_pos + q_abs + 1) / compress_ratio;
++                        esimd::simd<float, 8> s0 =
++                            (relu8(acc0.template select<8, 1>(base_row_off + 0).read()) +
++                             relu8(acc0.template select<8, 1>(base_row_off + 8).read()) +
++                             relu8(acc0.template select<8, 1>(base_row_off + 16).read()) +
++                             relu8(acc0.template select<8, 1>(base_row_off + 24).read())) * inv_d;
++                        esimd::simd<float, 8> s1 =
++                            (relu8(acc1.template select<8, 1>(base_row_off + 0).read()) +
++                             relu8(acc1.template select<8, 1>(base_row_off + 8).read()) +
++                             relu8(acc1.template select<8, 1>(base_row_off + 16).read()) +
++                             relu8(acc1.template select<8, 1>(base_row_off + 24).read())) * inv_d;
++                        esimd::simd<int, 8> idx0(b0, 1);
++                        esimd::simd<int, 8> idx1(b1, 1);
++                        s0.merge(-1e30f, idx0 >= num_vis);
++                        s1.merge(-1e30f, idx1 >= num_vis);
++                        float* row_dst = scores_ptr + static_cast<size_t>(q_abs) * max_complete_blocks;
++                        const bool dst_aligned16 = ((reinterpret_cast<uintptr_t>(row_dst) & 15u) == 0u);
++                        if (b0 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b0, s0);
++                        else for (int u = 0; u < 8 && b0 + u < max_complete_blocks; ++u) row_dst[b0 + u] = s0[u];
++                        if (b1 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b1, s1);
++                        else for (int u = 0; u < 8 && b1 + u < max_complete_blocks; ++u) row_dst[b1 + u] = s1[u];
++                    };
++                    store_q(q_start + tm * 2 + 0, 0);
++                    store_q(q_start + tm * 2 + 1, 32);
++                });
++        });
++    };
++
++    auto launch_xmx_large = [&]() {
++        namespace esimd = sycl::ext::intel::esimd;
++        // 1 WG = 32 queries (128 rows of Q) x 64 blocks of K, 32 threads (8 M x 4 N).
++        // Each thread computes 2 M-tiles (4 queries) x 2 N-tiles (16 blocks) = 4 DPAS accumulators.
++        // K=128 stepped in 2 iterations of K_step=64 (4 DPAS ksteps per iter, only 2 barriers!).
++        // Q_step SLM: 128 rows x 64 bf16 = 16 KB; K_step SLM: 64 blocks x 64 bf16 = 8 KB; Total = 24 KB SLM!
++        // Loads use 64-byte full cache-line block_load<uint32_t, 16> with b_tile outer for L2 reuse across Q-tiles!
++        constexpr int kQTile = 32;
++        constexpr int kThreadsM = 8;
++        constexpr int kThreadsN = 4;
++        constexpr int kWg = 32;
++        constexpr int kBTile = 64;
++        constexpr int kQSlmBytes = 4 * 16 * 128 * 2; // 4 ksteps x 16 M-tiles x 128 bf16 = 16 KB
++        constexpr int kKSlmOff = kQSlmBytes;
++        constexpr int kSlmTotalBytes = kQSlmBytes + 4 * 8 * 128 * 2; // +8 KB = 24 KB
++
++        const int block_tiles = (max_complete_blocks + kBTile - 1) / kBTile;
++        const int query_tiles = (query_count + kQTile - 1) / kQTile;
++        const uint32_t* q32_ptr = reinterpret_cast<const uint32_t*>(q_ptr);
++        const uint32_t* ck32_ptr = reinterpret_cast<const uint32_t*>(comp_k_ptr);
++        const float inv_d = inv_sqrt_d;
++        constexpr esimd::properties props_ck{
++            esimd::alignment<64>,
++            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
++            esimd::cache_hint_L2<esimd::cache_hint::cached>};
++
++        queue.submit([&](sycl::handler& cgh) {
++            cgh.parallel_for(
++                sycl::nd_range<1>(static_cast<size_t>(query_tiles) * block_tiles * kWg, kWg),
++                [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
++                    esimd::slm_init<kSlmTotalBytes>();
++                    const int group = static_cast<int>(item.get_group(0));
++                    // b_tile outer -> all query_tiles for the same b_tile hit L2 cache for compressed_k!
++                    const int b_tile = group / query_tiles;
++                    const int q_tile = group - b_tile * query_tiles;
++                    const int tid = static_cast<int>(item.get_local_linear_id());
++                    const int tm = tid >> 2; // 0..7 (owns M-tiles tm*2 and tm*2+1 -> 4 queries)
++                    const int tn = tid & 3;  // 0..3 (owns N-tiles tn*2 and tn*2+1 -> 16 blocks)
++
++                    const int q_start = q_tile * kQTile;
++                    const int q_cnt = (query_count - q_start) < kQTile ? (query_count - q_start) : kQTile;
++                    const int b_tile_start = b_tile * kBTile;
++                    const int tile_max_vis = (start_pos + q_start + q_cnt) / compress_ratio;
++
++                    if (b_tile_start >= tile_max_vis) {
++                        const int b0 = b_tile_start + tn * 16;
++                        const int q0 = q_start + tm * 4;
++                        for (int dq = 0; dq < 4; ++dq) {
++                            const int q = q0 + dq;
++                            if (q >= query_count) continue;
++                            float* dst = scores_ptr + static_cast<size_t>(q) * max_complete_blocks + b0;
++                            if (b0 + 16 <= max_complete_blocks && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u)) {
++                                esimd::block_store<float, 16>(dst, esimd::simd<float, 16>(-1e30f));
++                            } else {
++                                for (int u = 0; u < 16 && b0 + u < max_complete_blocks; ++u) dst[u] = -1e30f;
++                            }
++                        }
++                        return;
++                    }
++
++                    esimd::simd<float, 64> acc00(0.0f), acc01(0.0f), acc10(0.0f), acc11(0.0f);
++
++                    // For K-packing: 16 threads (tid 0..15) pack 8 N-tiles x 2 pairs of 64B cache lines!
++                    //Wait: even better, all 32 threads participate? 8 N-tiles x 2 (64B-chunks) = 16 pairs;
++                    // each of the 16 pairs has 8 blocks -> split 4 blocks per thread -> ALL 32 threads load 4x64B!
++                    const int k_nt = tid & 7;         // 0..7 (8 N-tiles)
++                    const int k_pair = (tid >> 3) & 1; // 0: sk 0..1 (dwords 0..15), 1: sk 2..3 (dwords 16..31)
++                    const int k_half = tid >> 4;       // 0 or 1 (only k_half==0 packs 8 rows -> 16 active loaders, 8x64B each, or all 32 load 16-dword K!)
++
++                    #pragma unroll
++                    for (int ki = 0; ki < 2; ++ki) {
++                        const int kpair_base = ki * 32; // 0 or 32 dwords (64 bf16)
++                        // 1. Load 128 Q rows x 64 bf16 (32 dwords = 128B per row): 4 rows per thread!
++                        #pragma unroll
++                        for (int r = 0; r < 4; ++r) {
++                            const int row_local = tid * 4 + r; // 0..127
++                            const int q_abs = q_start + (row_local >> 2);
++                            const int m_tile = row_local >> 3; // 0..15
++                            const int r_in_m = row_local & 7;
++                            esimd::simd<uint32_t, 32> qv(0u);
++                            if (q_abs < query_count) {
++                                const uint32_t* q_src = q32_ptr + static_cast<size_t>(q_abs) * 256u +
++                                                        (row_local & 3) * 64 + kpair_base;
++                                qv = esimd::block_load<uint32_t, 32>(q_src);
++                            }
++                            #pragma unroll
++                            for (int sk = 0; sk < 4; ++sk) {
++                                const uint32_t off = static_cast<uint32_t>(
++                                    ((sk * 16 + m_tile) * 64 + r_in_m * 8) * 4);
++                                esimd::slm_block_store<uint32_t, 8>(off, qv.template select<8, 1>(sk * 8).read());
++                            }
++                        }
++
++                        // 2. Load 64 K blocks x 64 bf16 using 64B full cache-line loads (16 threads x 8 blocks x 64B).
++                        if (k_half == 0) {
++                            const int kpair0 = kpair_base + k_pair * 16;
++                            esimd::simd<uint32_t, 64> b0_v(0u), b1_v(0u);
++                            #pragma unroll
++                            for (int n = 0; n < 8; ++n) {
++                                const int bn = b_tile_start + k_nt * 8 + n;
++                                if (bn < max_complete_blocks) {
++                                    esimd::simd<uint32_t, 16> line = esimd::block_load<uint32_t, 16>(
++                                        ck32_ptr + static_cast<size_t>(bn) * 64u + kpair0, props_ck);
++                                    b0_v.template select<8, 8>(n) = line.template select<8, 1>(0);
++                                    b1_v.template select<8, 8>(n) = line.template select<8, 1>(8);
++                                }
++                            }
++                            esimd::slm_block_store<uint32_t, 64>(
++                                static_cast<uint32_t>(kKSlmOff + ((k_pair * 2 + 0) * 8 + k_nt) * 256), b0_v);
++                            esimd::slm_block_store<uint32_t, 64>(
++                                static_cast<uint32_t>(kKSlmOff + ((k_pair * 2 + 1) * 8 + k_nt) * 256), b1_v);
++                        }
++                        esimd::barrier();
++
++                        // 3. 4 ksteps x 4 DPAS = 16 back-to-back XMX DPAS instructions!
++                        #pragma unroll
++                        for (int sk = 0; sk < 4; ++sk) {
++                            esimd::simd<bf16, 128> a0 = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>((sk * 16 + tm * 2 + 0) * 256));
++                            esimd::simd<bf16, 128> a1 = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>((sk * 16 + tm * 2 + 1) * 256));
++                            esimd::simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2 + 0) * 256));
++                            esimd::simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(
++                                static_cast<uint32_t>(kKSlmOff + (sk * 8 + tn * 2 + 1) * 256));
++                            acc00 = esimd::xmx::dpas<8, 8, float>(acc00, b0, a0);
++                            acc01 = esimd::xmx::dpas<8, 8, float>(acc01, b1, a0);
++                            acc10 = esimd::xmx::dpas<8, 8, float>(acc10, b0, a1);
++                            acc11 = esimd::xmx::dpas<8, 8, float>(acc11, b1, a1);
++                        }
++                        if (ki == 0) esimd::barrier();
++                    }
++
++                    const int b0 = b_tile_start + tn * 16;
++                    const int b1 = b0 + 8;
++                    auto relu8 = [](esimd::simd<float, 8> v) SYCL_ESIMD_FUNCTION {
++                        v.merge(0.0f, v < 0.0f);
++                        return v;
++                    };
++                    auto store_pair = [&](int q_abs, esimd::simd<float, 64>& a_lo,
++                                          esimd::simd<float, 64>& a_hi, int base_row_off) SYCL_ESIMD_FUNCTION {
++                        if (q_abs >= query_count) return;
++                        const int num_vis = (start_pos + q_abs + 1) / compress_ratio;
++                        esimd::simd<float, 8> s0 =
++                            (relu8(a_lo.template select<8, 1>(base_row_off + 0).read()) +
++                             relu8(a_lo.template select<8, 1>(base_row_off + 8).read()) +
++                             relu8(a_lo.template select<8, 1>(base_row_off + 16).read()) +
++                             relu8(a_lo.template select<8, 1>(base_row_off + 24).read())) * inv_d;
++                        esimd::simd<float, 8> s1 =
++                            (relu8(a_hi.template select<8, 1>(base_row_off + 0).read()) +
++                             relu8(a_hi.template select<8, 1>(base_row_off + 8).read()) +
++                             relu8(a_hi.template select<8, 1>(base_row_off + 16).read()) +
++                             relu8(a_hi.template select<8, 1>(base_row_off + 24).read())) * inv_d;
++                        esimd::simd<int, 8> idx0(b0, 1);
++                        esimd::simd<int, 8> idx1(b1, 1);
++                        s0.merge(-1e30f, idx0 >= num_vis);
++                        s1.merge(-1e30f, idx1 >= num_vis);
++                        float* row_dst = scores_ptr + static_cast<size_t>(q_abs) * max_complete_blocks;
++                        const bool dst_aligned16 = ((reinterpret_cast<uintptr_t>(row_dst) & 15u) == 0u);
++                        if (b0 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b0, s0);
++                        else for (int u = 0; u < 8 && b0 + u < max_complete_blocks; ++u) row_dst[b0 + u] = s0[u];
++                        if (b1 + 8 <= max_complete_blocks && dst_aligned16) esimd::block_store<float, 8>(row_dst + b1, s1);
++                        else for (int u = 0; u < 8 && b1 + u < max_complete_blocks; ++u) row_dst[b1 + u] = s1[u];
++                    };
++                    store_pair(q_start + tm * 4 + 0, acc00, acc01, 0);
++                    store_pair(q_start + tm * 4 + 1, acc00, acc01, 32);
++                    store_pair(q_start + tm * 4 + 2, acc10, acc11, 0);
++                    store_pair(q_start + tm * 4 + 3, acc10, acc11, 32);
++                });
++        });
++    };
++
++    if (query_count <= 16) {
++        launch_xmx_small();
++    } else {
++        launch_xmx_large();
++    }
++}
 +} // namespace aurex
 diff --git a/tests/test_iq_xmx.cpp b/tests/test_iq_xmx.cpp
 new file mode 100644

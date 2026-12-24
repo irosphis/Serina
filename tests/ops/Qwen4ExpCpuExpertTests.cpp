@@ -1,5 +1,8 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
+#include "models/Qwen4ExpHostArena.hpp"
+#include "models/Qwen4ExpHotsetPolicy.hpp"
+#include "models/Qwen4ExpHotExperts.hpp"
 #include "ops/MoeExpertOps.hpp"
 #include "ops/Qwen4ExpCpuExpertOps.hpp"
 #include "ops/CpuTilePool.hpp"
@@ -8,6 +11,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -19,6 +24,12 @@
 #include <future>
 #include <immintrin.h>
 #include <tbb/task_arena.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+#include <set>
+#include <thread>
+#endif
 
 namespace {
 
@@ -1339,11 +1350,418 @@ void run_microbenchmark() {
     std::cout << "=================================================================\n\n";
 }
 
+void test_qwen38_hotset_overflow_and_merge() {
+    std::cout << "\n=== [Test Qwen38] Overflow Hotset, PP Merge, Arena Prefetch Bounds ===\n";
+
+    // 1. HostArena async prefetch start boundary helper.
+    expect(aila::Qwen4ExpArenaInitialPrefetchTarget(0) == 1,
+           "stage 0 prefetch target starts at layer 1");
+    expect(aila::Qwen4ExpArenaInitialPrefetchTarget(24) == 25,
+           "stage 1 prefetch target starts at stage begin + 1");
+    expect(aila::Qwen4ExpArenaInitialPrefetchTarget(8) == 9,
+           "generic stage prefetch target starts at begin + 1");
+
+    // 2. Calibrated overflow hot key table validity and stage fill coverage.
+    constexpr int kLayers = 48;
+    constexpr int kExperts = 512;
+    constexpr int kTotal = kLayers * kExperts;
+    expect(aila::kDefaultHotExpertsPerLayer == 72, "default per-layer count == 72");
+    expect(aila::kDefaultHotExperts512OverflowCount == 8832,
+           "overflow count == 8832 (total 12,288 = 50% of 48x512)");
+    std::vector<uint8_t> in_default(kTotal, 0), in_overflow(kTotal, 0);
+    for (int l = 0; l < kLayers; ++l) {
+        for (int r = 0; r < aila::kDefaultHotExpertsPerLayer; ++r) {
+            const int e = aila::kQwen4ExpDefaultHotExperts[l][r];
+            expect(e >= 0 && e < kExperts, "default hot expert in range");
+            const int key = l * kExperts + e;
+            expect(!in_default[key], "default hot table has no duplicates");
+            in_default[key] = 1;
+        }
+    }
+    int stage_overflow[2] = {0, 0};
+    for (int idx = 0; idx < aila::kDefaultHotExperts512OverflowCount; ++idx) {
+        const int key = aila::kQwen4Exp512OverflowHotKeys[idx];
+        expect(key >= 0 && key < kTotal, "overflow hot key in 48x512 range");
+        expect(!in_overflow[key], "overflow hot table has no internal duplicates");
+        expect(!in_default[key], "overflow hot table is disjoint from default table");
+        in_overflow[key] = 1;
+        ++stage_overflow[(key / kExperts) < 24 ? 0 : 1];
+    }
+    expect(stage_overflow[0] > 0 && stage_overflow[1] > 0,
+           "both PP stages have overflow hot keys");
+    // Simulate the exact default->overflow admission order for typical PP stage
+    // capacities. Each stage must fill every slot from the two curated tables
+    // before the blind ascending expert loop is needed.
+    const int capacities[2] = {3834, 3735};
+    for (int stage = 0; stage < 2; ++stage) {
+        const int cap = capacities[stage];
+        const int default_per_stage = 24 * aila::kDefaultHotExpertsPerLayer;
+        expect(stage_overflow[stage] >= cap - default_per_stage,
+               "stage overflow list covers slots beyond default table");
+        std::vector<uint8_t> chosen(kTotal, 0);
+        int slot = 0;
+        for (int r = 0; r < aila::kDefaultHotExpertsPerLayer && slot < cap; ++r) {
+            for (int l = 0; l < kLayers && slot < cap; ++l) {
+                if (((l < 24) ? 0 : 1) != stage) continue;
+                const int key = l * kExperts + aila::kQwen4ExpDefaultHotExperts[l][r];
+                if (!chosen[key]) { chosen[key] = 1; ++slot; }
+            }
+        }
+        expect(slot == default_per_stage, "default table fills 72 experts per stage layer");
+        for (int idx = 0; idx < aila::kDefaultHotExperts512OverflowCount && slot < cap; ++idx) {
+            const int key = aila::kQwen4Exp512OverflowHotKeys[idx];
+            if (((key / kExperts) < 24 ? 0 : 1) != stage) continue;
+            if (!chosen[key]) { chosen[key] = 1; ++slot; }
+        }
+        expect(slot == cap, "overflow table fills PP stage slots before blind fallback");
+    }
+
+    // 3. MergeFrom combines two PP stage counters and Save ranks the merged counts.
+    Qwen4ExpHotsetPolicy head, peer;
+    head.Init(kLayers, kExperts);
+    peer.Init(kLayers, kExperts);
+    int ids[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    head.Observe(0, ids, 1, 10, false);   // decode += 1 for layer 0 keys
+    head.Observe(0, ids, 1, 10, true);    // prefill += 1 per key for layer 0
+    head.Observe(0, ids, 1, 10, true);    // prefill += 1 again -> total 2
+    peer.Observe(24, ids, 1, 10, false);  // decode += 1 for layer 24 keys
+    peer.Observe(24, ids, 1, 10, true);   // prefill += 1 per key for layer 24
+    peer.Observe(24, ids, 1, 10, true);   // prefill += 1 again -> total 2
+    expect(head.MergeFrom(peer), "MergeFrom accepts matching 48x512 policies");
+    expect(head.decode[0 * kExperts + 1] == 1 && head.prefill[0 * kExperts + 1] == 2 &&
+           head.unique[0 * kExperts + 1] == 3, "layer 0 counts preserved after merge");
+    expect(head.decode[24 * kExperts + 1] == 1 && head.prefill[24 * kExperts + 1] == 2 &&
+           head.unique[24 * kExperts + 1] == 3, "layer 24 counts merged into head");
+    Qwen4ExpHotsetPolicy wrong;
+    wrong.Init(kLayers, 256);
+    expect(!head.MergeFrom(wrong), "MergeFrom rejects mismatched dimensions");
+
+    const auto tmp_path = std::filesystem::temp_directory_path() / "aila_q4e_hotset_merge_test.txt";
+    head.Save(tmp_path.string(), "test-identity");
+    std::ifstream in(tmp_path);
+    expect(static_cast<bool>(in), "merged hotset export file opens");
+    std::string magic, identity;
+    int version = 0, layers = 0, experts = 0, count = 0;
+    in >> magic >> version >> identity >> layers >> experts >> count;
+    expect(magic == "AILA_Q4E_HOTSET" && version == 1 &&
+           identity == "test-identity" && layers == kLayers &&
+           experts == kExperts && count == kTotal, "merged export header matches");
+    std::vector<int64_t> saved_decode(kTotal, -1), saved_prefill(kTotal, -1);
+    uint64_t prev_d = ~0ULL, prev_p = ~0ULL;
+    int prev_k = -1;
+    for (int i = 0; i < count; ++i) {
+        int k = -1;
+        uint64_t d = 0, p = 0, u = 0;
+        in >> k >> d >> p >> u;
+        expect(k >= 0 && k < kTotal && saved_decode[k] < 0, "export keys valid and unique");
+        if (i > 0) {
+            const bool ordered = (d < prev_d) ||
+                (d == prev_d && (p < prev_p || (p == prev_p && k > prev_k)));
+            expect(ordered, "merged export sorted by decode/prefill/key");
+        }
+        saved_decode[k] = static_cast<int64_t>(d);
+        saved_prefill[k] = static_cast<int64_t>(p);
+        prev_d = d; prev_p = p; prev_k = k;
+    }
+    expect(saved_decode[0 * kExperts + 1] == 1 && saved_prefill[0 * kExperts + 1] == 2 &&
+           saved_decode[24 * kExperts + 1] == 1 && saved_prefill[24 * kExperts + 1] == 2,
+           "merged export contains both PP stage counts");
+    in.close();
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::cout << "  => PASSED: Qwen3.8 overflow hotset, PP merge, prefetch bounds.\n";
+}
+
+void test_cpu_tile_pool_topology_and_pinning() {
+    std::cout << "\n=== [Test Topology] Physical Core Ordering & Thread Pinning ===\n";
+
+    // 1. ParseCpuList
+    expect(ops::cpu::detail::ParseCpuList("0-11") == std::vector<int>({0,1,2,3,4,5,6,7,8,9,10,11}),
+           "ParseCpuList range");
+    expect(ops::cpu::detail::ParseCpuList("0,2,4-7\n") == std::vector<int>({0,2,4,5,6,7}),
+           "ParseCpuList mixed");
+    expect(ops::cpu::detail::ParseCpuList("").empty(), "ParseCpuList empty");
+    expect(ops::cpu::detail::ParseCpuList("12") == std::vector<int>({12}), "ParseCpuList single");
+
+    // 2. Hybrid 6P (2-way SMT) + 8E with PMU core_tier
+    std::vector<ops::cpu::detail::CpuTopologyEntry> hybrid_pmu;
+    for (int p = 0; p < 6; ++p) {
+        for (int sib = 0; sib < 2; ++sib) {
+            hybrid_pmu.push_back({p * 2 + sib, 0, p * 4, 2, 1024, (p == 2 || p == 3) ? 4700000ULL : 4600000ULL});
+        }
+    }
+    for (int e = 0; e < 8; ++e) {
+        hybrid_pmu.push_back({12 + e, 0, 24 + e, 1, 1024, 3500000ULL});
+    }
+    const auto pmu_layout = ops::cpu::detail::BuildPhysicalCoreOrder(hybrid_pmu);
+    expect(pmu_layout.core_ids.size() == 14, "hybrid PMU physical core count == 14");
+    expect(pmu_layout.performance_core_count == 6, "hybrid PMU P-core count == 6");
+    for (int i = 0; i < 6; ++i) {
+        expect(pmu_layout.core_ids[size_t(i)] < 12 && (pmu_layout.core_ids[size_t(i)] % 2) == 0,
+               "P-cores placed first with lowest SMT sibling");
+    }
+    for (int i = 6; i < 14; ++i) {
+        expect(pmu_layout.core_ids[size_t(i)] >= 12, "E-cores placed after P-cores");
+    }
+
+    // 3. Hybrid 6P+8E without PMU core_tier (freq fallback, e.g. container)
+    auto hybrid_freq = hybrid_pmu;
+    for (auto& entry : hybrid_freq) entry.core_tier = 1;
+    const auto freq_layout = ops::cpu::detail::BuildPhysicalCoreOrder(hybrid_freq);
+    expect(freq_layout.core_ids.size() == 14, "freq-fallback core count == 14");
+    expect(freq_layout.performance_core_count == 6, "freq-fallback P-core count == 6");
+    for (int i = 0; i < 6; ++i) {
+        expect(freq_layout.core_ids[size_t(i)] < 12, "freq-fallback P-cores first");
+    }
+
+    // 4. Heterogeneous capacity (ARM big.LITTLE)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> big_little = {
+        {0, 0, 0, 1, 512, 0},
+        {1, 0, 1, 1, 512, 0},
+        {2, 0, 2, 1, 1024, 0},
+        {3, 0, 3, 1, 1024, 0},
+    };
+    const auto bl_layout = ops::cpu::detail::BuildPhysicalCoreOrder(big_little);
+    expect(bl_layout.core_ids == std::vector<int>({2, 3, 0, 1}), "big.LITTLE ordering");
+    expect(bl_layout.performance_core_count == 2, "big.LITTLE P-core count == 2");
+
+    // 5. Two-socket homogeneous (overlapping core_id across packages)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> two_socket;
+    int lcpu = 0;
+    for (int pkg = 0; pkg < 2; ++pkg) {
+        for (int core = 0; core < 4; ++core) {
+            two_socket.push_back({lcpu++, pkg, core, 1, 1024, 3800000ULL});
+            two_socket.push_back({lcpu++, pkg, core, 1, 1024, 3800000ULL});
+        }
+    }
+    const auto sock_layout = ops::cpu::detail::BuildPhysicalCoreOrder(two_socket);
+    expect(sock_layout.core_ids.size() == 8, "2-socket physical cores == 8");
+    expect(sock_layout.performance_core_count == 8, "2-socket homogeneous P-cores == 8");
+
+    // 6. AMD multi-CCD (16C/32T across 2 CCDs/dies inside package 0 with repeating core_id 0..7)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> amd_ccd_sibs;
+    std::vector<ops::cpu::detail::CpuTopologyEntry> amd_ccd_die;
+    for (int ccd = 0; ccd < 2; ++ccd) {
+        for (int core = 0; core < 8; ++core) {
+            const int c0 = ccd * 8 + core;
+            const int c1 = c0 + 16;
+            amd_ccd_sibs.push_back({c0, 0, core, 1, 1024, 5700000ULL, ccd, c0});
+            amd_ccd_sibs.push_back({c1, 0, core, 1, 1024, 5700000ULL, ccd, c0});
+            amd_ccd_die.push_back({c0, 0, core, 1, 1024, 5700000ULL, ccd, -1});
+            amd_ccd_die.push_back({c1, 0, core, 1, 1024, 5700000ULL, ccd, -1});
+        }
+    }
+    const auto amd_sibs_layout = ops::cpu::detail::BuildPhysicalCoreOrder(amd_ccd_sibs);
+    const auto amd_die_layout = ops::cpu::detail::BuildPhysicalCoreOrder(amd_ccd_die);
+    expect(amd_sibs_layout.core_ids.size() == 16, "AMD multi-CCD (core_group_id) physical cores == 16");
+    expect(amd_sibs_layout.performance_core_count == 16, "AMD multi-CCD (core_group_id) P-cores == 16");
+    expect(amd_die_layout.core_ids.size() == 16, "AMD multi-CCD (die_id fallback) physical cores == 16");
+    expect(amd_die_layout.performance_core_count == 16, "AMD multi-CCD (die_id fallback) P-cores == 16");
+
+    // 7. Intel i7-13700K (8P x 2 SMT + 8E = 24 logical CPUs, 16 physical cores)
+    std::vector<ops::cpu::detail::CpuTopologyEntry> raptor_13700k;
+    for (int p = 0; p < 8; ++p) {
+        for (int sib = 0; sib < 2; ++sib) {
+            raptor_13700k.push_back({p * 2 + sib, 0, p * 4, 2, 1024, 5400000ULL, 0, p * 2});
+        }
+    }
+    for (int e = 0; e < 8; ++e) {
+        raptor_13700k.push_back({16 + e, 0, 32 + e, 1, 1024, 4200000ULL, 0, 16 + e});
+    }
+    const auto rpl_layout = ops::cpu::detail::BuildPhysicalCoreOrder(raptor_13700k);
+    expect(rpl_layout.core_ids.size() == 16, "13700K physical cores == 16");
+    expect(rpl_layout.performance_core_count == 8, "13700K P-cores == 8");
+    for (int i = 0; i < 8; ++i) {
+        expect(rpl_layout.core_ids[size_t(i)] < 16 && (rpl_layout.core_ids[size_t(i)] % 2) == 0,
+               "13700K P-cores ordered first");
+    }
+    for (int i = 8; i < 16; ++i) {
+        expect(rpl_layout.core_ids[size_t(i)] >= 16, "13700K E-cores ordered after P-cores");
+    }
+
+    // 8. Multi-worker exclusive CPU core partition planning
+    {
+        using ops::cpu::detail::ResolveCpuCorePartition;
+        using ops::cpu::detail::CpuWorkerCoreForPlan;
+        using ops::cpu::detail::TilePoolWorkerCoreForPlan;
+        using ops::cpu::detail::DefaultTilePoolThreadsForPlan;
+        const auto unpart = ResolveCpuCorePartition(16, 0, 0);
+        expect(!unpart.partitioned, "partition disabled by default");
+        expect(CpuWorkerCoreForPlan(unpart, 16) == 2, "unpartitioned worker core == 2");
+        expect(TilePoolWorkerCoreForPlan(unpart, 0, 3, 16) == 3 &&
+               TilePoolWorkerCoreForPlan(unpart, 12, 3, 16) == 15 &&
+               TilePoolWorkerCoreForPlan(unpart, 13, 3, 16) == 3,
+               "unpartitioned tile cores start at 3 and wrap");
+        expect(DefaultTilePoolThreadsForPlan(unpart, 16) == 8,
+               "unpartitioned default tile threads == clamp(total/2,1,8)");
+        const auto p0 = ResolveCpuCorePartition(16, 0, 8);
+        const auto p1 = ResolveCpuCorePartition(16, 8, 8);
+        expect(p0.partitioned && p0.base == 0 && p0.end == 8 && p0.count == 8,
+               "partition 0=[0,8)");
+        expect(p1.partitioned && p1.base == 8 && p1.end == 16 && p1.count == 8,
+               "partition 1=[8,16)");
+        expect(CpuWorkerCoreForPlan(p0, 16) == 2 && CpuWorkerCoreForPlan(p1, 16) == 10,
+               "partition worker cores are base+2 for count>=6");
+        expect(TilePoolWorkerCoreForPlan(p0, 0, 3, 16) == 3 &&
+               TilePoolWorkerCoreForPlan(p0, 4, 3, 16) == 7 &&
+               TilePoolWorkerCoreForPlan(p0, 5, 3, 16) == 3,
+               "tile cores stay inside [worker+1,end) and wrap");
+        expect(TilePoolWorkerCoreForPlan(p1, 0, 3, 16) == 11 &&
+               TilePoolWorkerCoreForPlan(p1, 4, 3, 16) == 15 &&
+               TilePoolWorkerCoreForPlan(p1, 5, 3, 16) == 11,
+               "second partition tile cores stay inside [11,16)");
+        expect(DefaultTilePoolThreadsForPlan(p0, 16) == 6 &&
+               DefaultTilePoolThreadsForPlan(p1, 16) == 6,
+               "partitioned tile threads == count-2 clamped");
+        const auto p4 = ResolveCpuCorePartition(16, 12, 8);
+        expect(p4.partitioned && p4.base == 12 && p4.count == 4 && p4.end == 16,
+               "partition count clamps to total");
+        expect(CpuWorkerCoreForPlan(p4, 16) == 13 &&
+               TilePoolWorkerCoreForPlan(p4, 0, 3, 16) == 14 &&
+               TilePoolWorkerCoreForPlan(p4, 1, 3, 16) == 15 &&
+               TilePoolWorkerCoreForPlan(p4, 2, 3, 16) == 14 &&
+               DefaultTilePoolThreadsForPlan(p4, 16) == 3,
+               "count=4 partition uses base+1 worker core and 3 tile threads");
+        const auto p6 = ResolveCpuCorePartition(16, 8, 6);
+        expect(p6.partitioned && CpuWorkerCoreForPlan(p6, 16) == 10 &&
+               TilePoolWorkerCoreForPlan(p6, 0, 3, 16) == 11 &&
+               TilePoolWorkerCoreForPlan(p6, 2, 3, 16) == 13 &&
+               TilePoolWorkerCoreForPlan(p6, 3, 3, 16) == 11 &&
+               DefaultTilePoolThreadsForPlan(p6, 16) == 4,
+               "count=6 partition uses base+2 worker core and 4 tile threads");
+        expect(!ResolveCpuCorePartition(16, 0, 3).partitioned &&
+               !ResolveCpuCorePartition(16, 14, 8).partitioned &&
+               !ResolveCpuCorePartition(16, 16, 4).partitioned,
+               "invalid or too-small partitions fall back to unpartitioned");
+        const auto base_only = ResolveCpuCorePartition(16, 8, 0);
+        expect(base_only.partitioned && base_only.base == 8 && base_only.count == 8 && base_only.end == 16,
+               "base-only partition extends to total");
+    }
+
+    // 9. PP per-stage exclusive core partitions (Wave 1)
+    {
+        using ops::cpu::detail::ResolvePpStageCorePartitionRange;
+        using ops::cpu::detail::CpuWorkerCoreForPlan;
+        using ops::cpu::detail::TilePoolWorkerCoreForPlan;
+        using ops::cpu::detail::DefaultTilePoolThreadsForPlan;
+        using ops::cpu::detail::ReservedCoordinatorCoresForPlan;
+        const auto pp0 = ResolvePpStageCorePartitionRange(0, 2, 0, 16, 16);
+        const auto pp1 = ResolvePpStageCorePartitionRange(1, 2, 0, 16, 16);
+        expect(pp0.partitioned && pp0.base == 0 && pp0.end == 8 && pp0.count == 8 &&
+               pp0.reserved_coordinator_cores == 1,
+               "PP stage 0 partition [0,8) reserves 1 coordinator core");
+        expect(pp1.partitioned && pp1.base == 8 && pp1.end == 16 && pp1.count == 8 &&
+               pp1.reserved_coordinator_cores == 1,
+               "PP stage 1 partition [8,16) reserves 1 coordinator core");
+        expect(ReservedCoordinatorCoresForPlan(pp0) == 1 &&
+               CpuWorkerCoreForPlan(pp0, 16) == 1 &&
+               CpuWorkerCoreForPlan(pp1, 16) == 9,
+               "PP worker cores are base+1 (1 and 9)");
+        expect(DefaultTilePoolThreadsForPlan(pp0, 16) == 7 &&
+               DefaultTilePoolThreadsForPlan(pp1, 16) == 7,
+               "PP tile pool threads == count-reserve (7)");
+        expect(TilePoolWorkerCoreForPlan(pp0, 0, 3, 16) == 2 &&
+               TilePoolWorkerCoreForPlan(pp0, 5, 3, 16) == 7 &&
+               TilePoolWorkerCoreForPlan(pp1, 0, 3, 16) == 10 &&
+               TilePoolWorkerCoreForPlan(pp1, 5, 3, 16) == 15,
+               "PP tile cores cover 2..7 and 10..15 exactly");
+        expect(CpuWorkerCoreForPlan(pp0, 16) < TilePoolWorkerCoreForPlan(pp0, 0, 3, 16) &&
+               TilePoolWorkerCoreForPlan(pp0, 5, 3, 16) < pp1.base &&
+               CpuWorkerCoreForPlan(pp1, 16) < TilePoolWorkerCoreForPlan(pp1, 0, 3, 16),
+               "PP stage core ranges are disjoint");
+        expect(!ResolvePpStageCorePartitionRange(0, 5, 0, 16, 16).partitioned &&
+               !ResolvePpStageCorePartitionRange(0, 2, 0, 7, 7).partitioned &&
+               !ResolvePpStageCorePartitionRange(0, 2, 16, 16, 16).partitioned,
+               "PP stage fallback when fewer than 4 cores/stage are available");
+        const int live_total = ops::cpu::PhysicalCoreCount();
+        const auto live_process = ops::cpu::CpuCorePartitionInfo();
+        if (live_total == 16 && !live_process.partitioned) {
+            const auto pub0 = ops::cpu::ResolvePpStageCorePartition(0, 2);
+            const auto pub1 = ops::cpu::ResolvePpStageCorePartition(1, 2);
+            expect(pub0.partitioned && pub0.base == 0 && pub0.end == 8 &&
+                   pub0.count == 8 && pub0.reserved_coordinator_cores == 1 &&
+                   pub1.partitioned && pub1.base == 8 && pub1.end == 16 &&
+                   pub1.count == 8 && pub1.reserved_coordinator_cores == 1,
+                   "ResolvePpStageCorePartition splits 16 cores into [0,8) and [8,16)");
+        }
+        const auto fb = ops::cpu::ResolvePpStageCorePartition(0, 1);
+        expect(fb.partitioned == live_process.partitioned &&
+               fb.base == live_process.base && fb.count == live_process.count &&
+               fb.end == live_process.end,
+               "ResolvePpStageCorePartition falls back to process partition");
+    }
+
+#ifdef __linux__
+    const auto& live_ids = ops::cpu::PhysicalCoreIds();
+    const int live_total = ops::cpu::PhysicalCoreCount();
+    const int live_p = ops::cpu::PerformanceCoreCount();
+    expect(live_total > 0 && live_total <= int(std::thread::hardware_concurrency()),
+           "live PhysicalCoreCount bounds");
+    expect(live_p >= 1 && live_p <= live_total, "live PerformanceCoreCount bounds");
+    std::set<int> uniq(live_ids.begin(), live_ids.end());
+    expect(static_cast<int>(uniq.size()) == live_total, "live core IDs unique");
+    std::cout << "  Live Linux topology: physical_cores=" << live_total
+              << ", performance_cores=" << live_p << ", ordered_ids=[";
+    for (int i = 0; i < live_total; ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << live_ids[size_t(i)];
+    }
+    std::cout << "]\n";
+
+    if (live_total >= 3) {
+        std::thread worker([&] {
+            ops::cpu::PinCurrentThreadToCore(2);
+            cpu_set_t mask{};
+            CPU_ZERO(&mask);
+            expect(pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) == 0,
+                   "pthread_getaffinity_np(PinCurrentThreadToCore)");
+            expect(CPU_COUNT(&mask) == 1, "PinCurrentThreadToCore sets exactly 1 CPU");
+            expect(CPU_ISSET(live_ids[2], &mask), "PinCurrentThreadToCore targets core[2]");
+        });
+        worker.join();
+    }
+
+    if (live_total >= 6) {
+        std::thread host_t([&] {
+            ops::cpu::PinCurrentThreadToNonWorkerCores(2, 4);
+            cpu_set_t mask{};
+            CPU_ZERO(&mask);
+            expect(pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) == 0,
+                   "pthread_getaffinity_np(PinCurrentThreadToNonWorkerCores)");
+            expect(CPU_ISSET(live_ids[0], &mask) && CPU_ISSET(live_ids[1], &mask),
+                   "non-worker mask includes cores 0 and 1");
+            for (int i = 2; i < 6; ++i) {
+                expect(!CPU_ISSET(live_ids[size_t(i)], &mask),
+                       "non-worker mask excludes reserved worker cores");
+            }
+            const bool hybrid_live = (live_p > 0 && live_p < live_total);
+            int non_worker_p = 0;
+            for (int i = 0; i < live_p; ++i) {
+                if (i < 2 || i >= 6) ++non_worker_p;
+            }
+            if (hybrid_live && non_worker_p >= 2) {
+                for (int i = live_p; i < live_total; ++i) {
+                    expect(!CPU_ISSET(live_ids[size_t(i)], &mask),
+                           "non-worker mask excludes E-cores when >=2 P-cores remain");
+                }
+            }
+        });
+        host_t.join();
+    }
+#endif
+    std::cout << "  => PASSED: Topology & thread pinning tests.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::cout << "Starting Qwen4Exp CPU Expert H2a Verification Suite...\n";
     try {
+        if (argc == 2 && std::string(argv[1]) == "--topology") {
+            test_cpu_tile_pool_topology_and_pinning();
+            test_qwen38_hotset_overflow_and_merge();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--nf4-q8") {
             test_nf4_q8_batch();
             return 0;
@@ -1379,6 +1797,8 @@ int main(int argc, char** argv) {
         test_nf4_q8_scale_shift();
         test_nf4_q8_activation64();
         test_nf4_q8_per_expert_dag();
+        test_cpu_tile_pool_topology_and_pinning();
+        test_qwen38_hotset_overflow_and_merge();
         test_edge_cases_and_robustness();
         test_nested_rounding_contract();
         test_cpu_self_consistency();

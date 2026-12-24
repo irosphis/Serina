@@ -1,12 +1,12 @@
 # Project Serina
 
-Serina 在 NixOS 上用一张 Intel Arc A770 运行 [Qwen4-35B-A3B BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)。常驻 API 默认单会话 256K，日常生成限速每秒 60 词元。手机和电脑共用同一份模型，支持流式对话、工具调用、可选联网搜索和 MCP。服务随系统启动，退出 SSH 不影响使用。3.25 位 GSQ 仍可切换使用。
+Serina 在 NixOS 上用一张 Intel Arc A770 运行 [Qwen4-35B-A3B BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4)。常驻 API 默认使用 256K 上下文，同时处理一个请求，最多保留两段对话缓存，日常生成限速每秒 60 词元。手机和电脑共用同一份模型，支持流式对话、工具调用、可选联网搜索和 MCP。启用自启后，退出 SSH 不影响使用。3.25 位 GSQ 仍可切换使用。
 
 ## 本地开发
 
-本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，已合入 [Aila main 的 817fafa](https://github.com/Blackwood416/Aila/commit/817fafa58c7feac73671d76973d070b61b019bdb)，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
+本仓库是 [Blackwood416/Aila](https://github.com/Blackwood416/Aila) 的本地 fork。分支 `serina` 从标签 `0.4.1`（`44cf888`）分出，已合入 [Aila 0.4.2 之后的 1050aca](https://github.com/Blackwood416/Aila/commit/1050aca95b26a2d8b2c144a972e7fb75e9710198)，保留上游提交和 [MIT 许可证](LICENSE)。[上游英文说明](README_Aila.md) 和 [中文说明](README_zh.md) 对应原版引擎。本机仅配置了用于拉取的 `upstream`，没有发布仓库。
 
-原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 以 `2bf313b` 为基线，构建时自动应用[本地 IQ 算子补丁](tools/aurex/iq.patch)。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
+原生后端直接编译本仓库的 `src/`、`include/` 和 `tests/`。Aurex 以 [d04b203](https://github.com/Blackwood416/Aurex/commit/d04b20324dc886a540a3b6543ec4f28658764ea1) 为基线，构建时自动应用[本地 IQ、QSA 和 GDN 算子补丁](tools/aurex/iq.patch)。在已有工具链的机器上可运行以下命令。编译不会启动推理或重启在线服务。
 
 ```bash
 git diff --stat upstream/main..HEAD
@@ -16,6 +16,8 @@ bash serina.sh api-build
 ```
 
 `bash serina.sh test-native` 另含 GPU 算子和 Qwen4Exp 测试。默认跳过占用整张显卡的 NF4 + DFlash2 端到端测试。要运行这项测试，请先停用 API 并执行 `bash serina.sh test-native --with-dflash2`。启动器会检查 `models/weights` 和 `models/draft`，缺文件时会报错。测试完成后可用 `systemctl --user start serina-api` 恢复服务。测试的通过条件和逐词对照结果见[实测说明](docs/Qwen4Exp_A770.md#nf4-and-dflash2-verification)。
+
+`bash serina.sh test-pp` 使用同一张 A770 验证当前 35B 检查点的单段与两段流水线。它会依次加载两次模型，结束后释放资源。双卡使用条件和验证范围见[双卡说明](docs/dual-arc.md)。
 
 原生 CLI 和 Worker 位于 `.local/native/build`，服务端位于 `.local/native/http`。服务端测试通过才写入 `.verified`。首次原生构建前，已有安装可回退到旧版二进制。旧的 `.local/src/Aila` 仅留在本机备份，不参与编译。权重、密钥、上传内容、构建产物均不入库。
 
@@ -53,6 +55,8 @@ bash serina.sh gsq-enable  # 切回 Vulkan，后端标识 gsq325
 原生版支持纯文本单会话、流式响应、多轮消息、思考开关和预算。高速模式用更多显存换取更高的生成速度。高速模式在 GPU 上保留前 80K 词元的注意力缓存，默认每批最多读入 256 个词元。可用 `bash serina.sh xmx-on` 试用最多 1,024 个词元的长提示混合精度加速，可能改变长文回答。`bash serina.sh xmx-off` 恢复原精度。超过 80K 后转入主机内存，速度会下降。首次读取长文可能超过一分钟。追问或在读入期间断线重试时，客户端仍需提交完整对话，服务会复用匹配的历史。详见[本机测试](docs/Qwen4Exp_A770.md#native-gsq-generation-on-the-a770)。原生 GSQ 与 NF4 默认都按每秒 60 词元控制生成速度，思考与正文共用额度。
 
 ## NF4 日常使用
+
+默认保留一个可转入系统内存的空闲会话，短问答或标题生成后可继续使用长文缓存。手机端不需要更改地址或密钥。256K 下，第二份 INT8 KV 主存缓存约占 2.54 GiB。设置 `AILA_Q4E_TWO_CHAT_CACHE=0` 可退回单缓存。512K 需要显式设置，默认使用单缓存，详见[窗口与工具设置](docs/phone.md#输出长度)。
 
 在已运行的旧版服务上先执行 `bash serina.sh api-build` 和 `bash serina.sh api` 更新二进制和用户服务，再执行 `bash serina.sh nf4-enable` 切换到 NF4。用 `bash serina.sh gsq-status` 核对在线模型为 `qwen4exp_nf4`、窗口为 `262144`。
 
@@ -136,7 +140,7 @@ bash serina.sh api
 | --- | ---: | --- |
 | `SERINA_TPS` | 60 | 每秒目标生成词元数。0 取消限制。实际速度可能较低。此设置不限制硬件功率 |
 | `SERINA_ACCEL` | mtp | `mtp` 内置多词预测，`plain` 常规逐词生成，`dflash2` 用可选辅助模型 |
-| `SERINA_API_CONTEXT` | 262144 | NF4 API 的总窗口，可设为 32768、65536、131072、262144 |
+| `SERINA_API_CONTEXT` | 262144 | NF4 API 的总窗口，可设为 32768、65536、131072、262144，另支持实验性 524288 |
 | `SERINA_API_CHUNK` | 8192 | NF4 API 每批输入上限，可设为 1 到 8192 |
 | `SERINA_CONTEXT` | 4096 | 提示、历史和回答共用的上下文长度 |
 | `SERINA_CHUNK` | 4096 | 预填充最大分块 |

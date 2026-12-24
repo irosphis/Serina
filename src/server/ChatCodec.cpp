@@ -1252,6 +1252,8 @@ std::string BuildDiffusionMessagesJson(const PreparedChat& prepared,
 PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, const ChatSettings& settings) {
     auto core = PrepareChatCore(body, settings);
     auto& prepared = core.prepared;
+    static const bool recoverTools = aila::env::read_int_raw("SERINA_TOOL_RECOVERY", 0) != 0;
+    prepared.recoverToolCalls = recoverTools;
     auto& extracted = core.extracted;
     auto& sentinelPrefix = core.sentinelPrefix;
     auto& thinkingBudget = core.thinkingBudget;
@@ -1788,6 +1790,10 @@ struct ChatOutput::State {
     bool extractTools;
     bool parallelToolCalls;
     bool requireTool;
+    bool recoverTools;
+    std::unordered_map<std::string, Json::Value> toolSchemas;
+    size_t sentReasoning = 0;
+    bool holdingCall = false;
     std::string forcedFunction;
     std::unordered_set<std::string> declaredTools;
     std::unordered_set<std::string> allowedTools;
@@ -1815,6 +1821,7 @@ struct ChatOutput::State {
           extractTools(!prepared.chatRequest.tools.empty() && prepared.chatRequest.tool_choice != chat::ToolChoice::None),
           parallelToolCalls(prepared.parallelToolCalls),
           requireTool(prepared.chatRequest.tool_choice == chat::ToolChoice::Required || prepared.chatRequest.tool_choice == chat::ToolChoice::Function),
+          recoverTools(prepared.recoverToolCalls && extractTools),
           forcedFunction(prepared.chatRequest.tool_choice == chat::ToolChoice::Function ? prepared.chatRequest.tool_choice_function_name : ""),
           allowedTools(prepared.allowedTools.begin(), prepared.allowedTools.end()),
           stopMatcher(prepared.stopSequences) {
@@ -1830,6 +1837,7 @@ struct ChatOutput::State {
                                   &schema, &parseErr) &&
                     schema.isObject() && schema.isMember("properties") && schema["properties"].isObject()) {
                     std::unordered_set<std::string> stringProps;
+                    if (recoverTools) toolSchemas.emplace(tool.name, schema);
                     const auto& props = schema["properties"];
                     for (const auto& propName : props.getMemberNames()) {
                         const auto& propDef = props[propName];
@@ -2091,7 +2099,10 @@ struct ChatOutput::State {
                 activeTool.paramScanOffset = 0;
                 const bool isDuplicate = !activeTool.seenParams.insert(paramName).second;
                 const bool isStringParam = activeTool.stringParams && activeTool.stringParams->count(paramName) > 0;
-                if (!isDuplicate && isStringParam) {
+                // Once the first explicit closer arrives, this is ordinary XML.
+                // Until then the first value may contain several bare parameters.
+                const bool mayNeedRepair = recoverTools && activeTool.firstParam && toolSchemas.count(activeTool.funcName);
+                if (!isDuplicate && isStringParam && !mayNeedRepair) {
                     std::string prefix;
                     prefix.reserve(paramName.size() + 6);
                     if (!activeTool.firstParam) prefix.push_back(',');
@@ -2172,6 +2183,19 @@ struct ChatOutput::State {
                 const size_t close = activeTool.buf.find(kParamClose, activeTool.paramScanOffset);
                 if (close == std::string::npos) {
                     if (closed) {
+                        if (recoverTools && activeTool.firstParam && toolSchemas.count(activeTool.funcName)) {
+                            const auto repaired = RecoverXml("<tool_call><function=" + activeTool.funcName +
+                                "><parameter=" + activeTool.pendingParamName + ">" + activeTool.buf + "</tool_call>", false);
+                            if (repaired) {
+                                const auto& args = repaired->function.arguments_json;
+                                // The opening brace and function name have already streamed.
+                                QueueToolArgBytes(std::string_view(args).substr(1, args.size() - 2), frames);
+                                activeTool.buf.clear();
+                                activeTool.xmlState = IncrementalToolState::XmlState::AfterFunction;
+                                WarnRecoveredParameters();
+                                continue;
+                            }
+                        }
                         throw ApiError(502, "invalid_tool_call", "Model tool output is invalid: Unclosed <parameter> in XML tool block");
                     }
                     if (activeTool.accumulatedArgs.size() + activeTool.buf.size() > kMaxToolArgumentBytes + 64) {
@@ -2350,8 +2374,102 @@ struct ChatOutput::State {
         AdvanceXmlToolBody(frames, closed);
     }
 
+    // A missing XML end tag is recoverable only for a declared, unambiguous
+    // sequence of parameters. Never infer an outer boundary or invent a value.
+    std::optional<chat::ChatToolCall> RecoverXml(std::string_view block, bool fromReasoning) const {
+        constexpr std::string_view open = "<tool_call>", close = "</tool_call>";
+        constexpr std::string_view fn = "<function=", endFn = "</function>";
+        constexpr std::string_view param = "<parameter=", endParam = "</parameter>";
+        if (!recoverTools || block.size() > kMaxToolArgumentBytes ||
+            block.size() < open.size() + close.size() || block.substr(0, open.size()) != open ||
+            block.substr(block.size() - close.size()) != close) return {};
+        block.remove_prefix(open.size());
+        block.remove_suffix(close.size());
+        auto skipSpace = [&] {
+            block.remove_prefix(std::min(block.size(), block.find_first_not_of(" \t\r\n")));
+        };
+        auto readName = [&](std::string_view tag) -> std::string {
+            if (block.substr(0, tag.size()) != tag) return {};
+            const auto end = block.find('>');
+            if (end == block.npos) return {};
+            std::string name(block.substr(tag.size(), end - tag.size()));
+            block.remove_prefix(end + 1);
+            return name;
+        };
+        skipSpace();
+        chat::ChatToolCall call;
+        auto& f = call.function;
+        f.name = readName(fn);
+        const auto schema = toolSchemas.find(f.name);
+        if (schema == toolSchemas.end()) return {};
+        const auto& props = schema->second["properties"];
+        const bool closedParams = block.find(endParam) != block.npos;
+        if (closedParams && !fromReasoning) return {}; // normal XML uses the existing codec
+        std::unordered_set<std::string> seen;
+        f.arguments_json = "{";
+        skipSpace();
+        while (block.substr(0, param.size()) == param) {
+            const auto name = readName(param);
+            if (name.empty() || !props.isMember(name) || !seen.insert(name).second) return {};
+            const auto& prop = props[name];
+            if (!prop.isObject() || !prop["type"].isString()) return {};
+            const auto type = prop["type"].asString();
+            auto end = closedParams ? block.find(endParam) : block.find("\n<parameter=");
+            if (end == block.npos) {
+                if (closedParams) return {};
+                end = block.find(endFn);
+                if (end == block.npos) end = block.size();
+            }
+            const auto raw = block.substr(0, end);
+            if (raw.find('<') != raw.npos || Trim(raw).empty()) return {};
+            const auto value = chat::format_xml_parameter_json_value(raw, type == "string");
+            if (seen.size() > 1) f.arguments_json += ',';
+            f.arguments_json += JsonText(Json::Value(name)) + ":" + value;
+            if (f.arguments_json.size() >= kMaxToolArgumentBytes) return {};
+            block.remove_prefix(end + (closedParams ? endParam.size() : 0));
+            skipSpace();
+        }
+        if (block.substr(0, endFn.size()) == endFn) {
+            block.remove_prefix(endFn.size());
+            skipSpace();
+        } else if (closedParams || seen.empty()) return {};
+        if (!block.empty()) return {};
+        f.arguments_json += "}";
+        const auto& required = schema->second["required"];
+        if (!required.isNull() && !required.isArray()) return {};
+        for (const auto& key : required) {
+            if (!key.isString() || !seen.count(key.asString())) return {};
+        }
+        Json::Value args;
+        try { args = ParseBody(f.arguments_json, kMaxToolArgumentBytes); }
+        catch (const ApiError&) { return {}; }
+        for (const auto& name : seen) {
+            const auto type = props[name]["type"].asString();
+            const auto& v = args[name];
+            if (!((type == "string" && v.isString()) || (type == "boolean" && v.isBool()) ||
+                  (type == "integer" && v.isIntegral()) || (type == "number" && v.isNumeric()) ||
+                  (type == "object" && v.isObject()) || (type == "array" && v.isArray()))) return {};
+        }
+        return call;
+    }
+
+    void WarnRecoveredParameters() {
+        if (warnings.size() < 4) warnings.emplace_back("Recovered missing XML parameter end tags");
+    }
+
     void AddTool(const chat::StructuredStreamEvent& event, std::vector<std::string>& frames) {
-        const auto call = ParseToolEvent(event, identity.id, toolStringParams);
+        if (recoverTools && event.text.find("</parameter>") == std::string::npos &&
+            event.text.find("<parameter=") != std::string::npos) {
+            if (auto call = RecoverXml(event.text, false)) {
+                EmitCall(*call, frames);
+                WarnRecoveredParameters();
+                return;
+            }
+        }
+        EmitCall(ParseToolEvent(event, identity.id, toolStringParams), frames);
+    }
+
+    void EmitCall(const chat::ChatToolCall& call, std::vector<std::string>& frames) {
         ValidateToolCallName(call.function.name);
         const auto index = toolCalls.size();
         Json::Value value(Json::objectValue);
@@ -2387,12 +2505,36 @@ struct ChatOutput::State {
         }
     }
 
+    // Hold only a possible terminal XML call. An ordinary closing </think>,
+    // a token limit or an unrecognized suffix releases it as reasoning instead.
+    void DrainReasoning(std::string& text, std::string& field, std::vector<std::string>& frames,
+                        bool allowHold) {
+        if (sentReasoning == reasoning.size()) return;
+        size_t end = reasoning.size();
+        if (allowHold && recoverTools && requireTool) {
+            if (holdingCall) return;
+            constexpr std::string_view marker = "<tool_call>";
+            const std::string_view pending = std::string_view(reasoning).substr(sentReasoning);
+            const size_t pos = pending.find(marker);
+            holdingCall = pos != pending.npos;
+            end = holdingCall ? sentReasoning + pos : end - LongestSuffixMatchingPrefix(pending, marker);
+        }
+        if (end == sentReasoning) return;
+        if (!text.empty() && field != "reasoning_content") FlushDelta(text, field, frames);
+        field = "reasoning_content";
+        text.append(reasoning, sentReasoning, end - sentReasoning);
+        sentReasoning = end;
+        if (!allowHold) holdingCall = false;
+    }
+
     bool AppendEvents(const std::vector<chat::StructuredStreamEvent>& events, std::string& deltaText,
                       std::string& deltaField, std::vector<std::string>& frames, bool& sawReasoningDelta) {
         for (const auto& event : events) {
             if (event.type != chat::StructuredStreamEventType::ContentDelta &&
                 event.type != chat::StructuredStreamEventType::ReasoningDelta &&
                 event.type != chat::StructuredStreamEventType::ToolCallDelta) continue;
+            if (event.type != chat::StructuredStreamEventType::ReasoningDelta)
+                DrainReasoning(deltaText, deltaField, frames, false);
             if (event.type == chat::StructuredStreamEventType::ToolCallDelta && extractTools) {
                 FlushContentBeforeToolCall(deltaText, deltaField, frames);
                 AddTool(event, frames);
@@ -2401,10 +2543,8 @@ struct ChatOutput::State {
             const bool isReasoning = event.type == chat::StructuredStreamEventType::ReasoningDelta;
             if (isReasoning) {
                 sawReasoningDelta = true;
-                if (!deltaText.empty() && deltaField != "reasoning_content") FlushDelta(deltaText, deltaField, frames);
-                deltaField = "reasoning_content";
-                deltaText += event.text;
                 reasoning += event.text;
+                DrainReasoning(deltaText, deltaField, frames, true);
                 continue;
             }
             if (event.type == chat::StructuredStreamEventType::ToolCallDelta) toolBlockSeen = true;
@@ -2466,6 +2606,7 @@ struct ChatOutput::State {
             }
             const bool stopHit = AppendEvents(events, deltaText, deltaField, frames, sawReasoningDelta);
             if (stopHit) break;
+            if (!parser.in_reasoning()) DrainReasoning(deltaText, deltaField, frames, false);
             offset = end;
         }
         if (singleToken && !bytes.empty() && (wasInReasoning || parser.in_reasoning() || sawReasoningDelta)) {
@@ -2818,6 +2959,19 @@ struct ChatOutput::State {
                             content += held;
                         }
                     }
+                    // Never turn examples or automatic, hidden reasoning into actions.
+                    if (endedInReasoning && holdingCall && requireTool && toolCalls.empty() &&
+                        content.empty() && !stopMatcher.Matched() && summary.endReason == wire::EndReason::StopToken &&
+                        reasoning.find('`') == std::string::npos && reasoning.find("~~~") == std::string::npos &&
+                        (!sentReasoning || std::string_view("\\\"'<>: ").find(reasoning[sentReasoning-1]) == std::string_view::npos)) {
+                        if (auto call = RecoverXml(Trim(std::string_view(reasoning).substr(sentReasoning)), true)) {
+                            FlushDelta(tailText, tailField, frames);
+                            EmitCall(*call, frames);
+                            reasoning.resize(sentReasoning);
+                            if (warnings.size() < 4) warnings.emplace_back("Recovered required terminal XML tool call");
+                        }
+                    }
+                    DrainReasoning(tailText, tailField, frames, false);
                     FlushDelta(tailText, tailField, frames);
                     if (endedInReasoning && content.empty() && toolCalls.empty() && !stopMatcher.Matched()) {
                         if (warnings.size() < 4) {

@@ -51,7 +51,7 @@ for _ in range(90):
 models = json.load(expect(response, 200))["data"]
 model = next(item for item in models if item["id"] == "serina")
 context = model["context_length"]
-assert context in (32768, 65536, 131072, 262144) and model["max_completion_tokens"] == context - 1, model
+assert context in (32768, 65536, 131072, 262144, 524288) and model["max_completion_tokens"] == context - 1, model
 print(f"模型 serina，{context//1024}K 上下文，输出按剩余上下文分配", flush=True)
 
 def chat(messages, **options):
@@ -89,6 +89,33 @@ def check_tools():
     call, = first["message"]["tool_calls"]
     assert call["function"]["name"] == fn["name"] and call["id"], call
     assert json.loads(call["function"]["arguments"]) == {"id": "KJ-7826"}, call
+    if model["backend"] == "qwen4exp_nf4":
+        # Exercise a client that consumes deltas. No external function is executed.
+        args, names, ids, reasons = [], [], [], []
+        done = False
+        with chat(messages, tools=tools, tool_choice="auto", parallel_tool_calls=False,
+                  stream=True, max_tokens=128, user="api-test-tool-stream") as response:
+            for line in response:
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                    break
+                for choice in json.loads(data)["choices"]:
+                    if choice.get("finish_reason"):
+                        reasons.append(choice["finish_reason"])
+                    for delta in choice["delta"].get("tool_calls", []):
+                        assert delta["index"] == 0, delta
+                        if delta.get("id"):
+                            ids.append(delta["id"])
+                        function = delta.get("function", {})
+                        if function.get("name"):
+                            names.append(function["name"])
+                        args.append(function.get("arguments", ""))
+        assert done and reasons == ["tool_calls"] and len(ids) == 1 and names == [fn["name"]]
+        assert json.loads("".join(args)) == {"id": "KJ-7826"}
+        print("流式工具调用的名称、参数和结束信号通过", flush=True)
     messages.extend([first["message"], dict(role="tool", tool_call_id=call["id"], content='{"stock_code":"T-1378"}')])
     last = json.load(chat(messages, tools=tools, max_tokens=64))["choices"][0]
     assert last["finish_reason"] == "stop" and "T-1378" in last["message"]["content"], last

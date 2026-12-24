@@ -1,6 +1,6 @@
 # 连接 Serina API
 
-NF4 模式下，手机、电脑和网页共用同一个 OpenAI 兼容 API。服务端开机自动加载模型，保持电脑开机、联网和唤醒即可。远程设备需要能通过 [Tailscale 私有网络](https://tailscale.com/docs/how-to/quickstart)访问它。无需 SSH 登录或切换服务模式。
+NF4 模式下，手机、电脑和网页共用同一个 OpenAI 兼容 API。启用自启后，服务端开机自动加载模型，保持电脑开机、联网和唤醒即可。远程设备需要能通过 [Tailscale 私有网络](https://tailscale.com/docs/how-to/quickstart)访问它。无需 SSH 登录或切换服务模式。
 
 NF4 和 GSQ 3.25 共用一个网关。启用 [Tailscale 私网入口](gsq325.md#客户端)后可直接沿用下面的手机地址、密钥和模型 ID。两者默认窗口均为 256K，切换后可用 `bash serina.sh gsq-status` 核对。
 
@@ -9,7 +9,7 @@ NF4 和 GSQ 3.25 共用一个网关。启用 [Tailscale 私网入口](gsq325.md#
 - Base URL 为 `http://SERVER_TAILSCALE_IP:8787/v1`，模型 ID 为 `serina`。若更换 Tailscale 地址，请用新地址替换 IP。
 - 服务端本机也可访问 `http://127.0.0.1:8787/v1`。两个地址共用一份模型、一个推理槽位和同一密钥。
 - 新设备需要密钥时，在项目目录执行 `bash serina.sh api-key`，私下复制整行。密钥保存在 `.local/api/key`，权限为 600，已排除在版本控制之外。不要把密钥放进网址或聊天记录。
-- 服务由 systemd 管理。首次加载一般需要十几秒。若启动时未分配 Tailscale IPv4，先开放本机访问，检测到私网地址后 网关会自动添加监听，保留已加载的模型和缓存。详见[服务维护](../README.md#服务维护)。
+- 服务由 systemd 管理。首次加载一般需要十几秒。若启动时未分配 Tailscale IPv4，先开放本机访问，检测到私网地址后，网关会自动添加监听，保留已加载的模型和缓存。详见[服务维护](../README.md#服务维护)。
 
 ## 手机端
 
@@ -76,9 +76,28 @@ curl.exe --noproxy "*" --connect-timeout 5 -i http://SERVER_TAILSCALE_IP:8787/v1
 
 直接调用 API 时，省略 `max_tokens` 和 `max_completion_tokens` 就能使用剩余空间。两者最多传一个，取值为 1 到当前上下文长度之间的整数。服务端会取请求值和实际剩余空间中的较小值。输入已占满窗口时需缩短历史或新开对话。看到 `finish_reason: "length"` 表示已用完本轮额度。
 
+## 对话缓存和工具调用
+
+在同一客户端继续长文时，请保持历史、工具定义和 `user` 值一致。网关用 `user` 的摘要隔离缓存。切换用户、改写前文或缓存被淘汰都可能导致重新读入。缓存不写入磁盘，重启后失效。并发请求仍会返回 429。
+
+NF4 支持从结尾完整的 XML 工具块恢复缺失的参数结束标签。参数名需已声明、不能重复，且须满足必填字段和基本类型检查。首个参数的流式输出可能等到参数闭合。只有明确要求调用工具（`required` 或指定函数）且模型自然停止时，才尝试从未闭合的思考末尾恢复工具调用。`auto` 模式下思考文本不会触发该恢复。若要关闭恢复逻辑，可设置 `SERINA_TOOL_RECOVERY=0`。客户端仍负责执行前确认和权限控制。
+
 ## NF4 256K 实测
 
-同一张 A770 在 260,086 词元的合成文档里按顺序找回了三处验收码，首字用时 245.46 秒。追问复用了 260,085 个词元，首字用时 1.03 秒。保持流式响应并使用较长的请求超时。性能和机器占用见[实测说明](Qwen4Exp_A770.md#serina-nf4-service-on-the-a770)。
+更新后，同一张 A770 在 260,086 词元的合成文档里按顺序找回了三处验收码，首字用时 149.90 秒。追问复用了 260,104 个词元，首字用时 0.89 秒。保持流式响应并使用较长的请求超时。性能和机器占用见[实测说明](Qwen4Exp_A770.md#serina-nf4-service-on-the-a770)。
+
+## 按需开启 512K
+
+在 32 GiB 内存的单卡电脑上，日常建议保留 256K 双缓存。只在需要超长输入时切换。先确认当前后端为 NF4，再执行 `systemctl --user edit serina-api`，在编辑区加入以下两行。
+
+```ini
+[Service]
+Environment=SERINA_API_CONTEXT=524288
+```
+
+保存后，已运行的服务可以执行 `systemctl --user restart serina-api`。暂停期间可以等下次手动启动时生效。客户端的上下文长度同步改成 524288。此设置默认只保留一份缓存，跳过视觉编码器。要恢复 256K，删除这条环境变量并在下次启动后同步修改客户端。
+
+本机实测 518,667 词元的合成文档首次等待 356.48 秒，收到 35 次保活，三个验收码顺序正确。追问复用了 518,685 个词元，首字等待 1.42 秒。首次处理长文前请确认客户端允许至少 10 分钟总耗时。可用 `python3 -I tools/check-long.py --512k` 复测。
 
 ## 早期 128K 测试
 
@@ -119,4 +138,4 @@ curl.exe --noproxy "*" --connect-timeout 5 -i http://SERVER_TAILSCALE_IP:8787/v1
 
 新环境中先按[项目说明](../README.md#从头部署-nf4)构建主程序并准备同一批权重。`bash serina.sh api-build` 从当前仓库直接构建 AilaWorker 和 AilaServer 并运行服务端测试。然后执行一次 `bash serina.sh api` 安装和启用用户服务。重建已在运行的程序后，用 `systemctl --user restart serina-api` 切换到新版本。详见 [Aila Linux 上游说明](https://github.com/Blackwood416/Aila/blob/0.4.1/docs/Linux-chat-server.md)。
 
-NF4 API 默认单会话、常规逐词生成、8 个 CPU 专家线程、8192 词元输入分块、约 60 词元/秒。可通过 `systemctl --user edit serina-api` 在 `[Service]` 下设置 `Environment=SERINA_API_CONTEXT=65536` 等持久参数，支持 32768、65536、131072 和 262144。重启服务后同步调整客户端的上下文和最大输出。WebUI 与管理路由已禁用，模型、聊天和 MCP 接口均要求密钥。
+NF4 API 默认同时生成一条回答，可保留两段对话缓存。采用常规逐词生成、8 个 CPU 专家线程、8192 词元输入分块、约 60 词元/秒。可通过 `systemctl --user edit serina-api` 在 `[Service]` 下设置 `Environment=SERINA_API_CONTEXT=65536` 等持久参数，支持 32768、65536、131072 和 262144。实验性 524288 仅适用于 NF4，默认单缓存，跳过视觉编码器，单份 INT8 KV 主存约 5.08 GiB。重启服务后同步调整客户端的上下文和最大输出。WebUI 与管理路由已禁用，模型、聊天和 MCP 接口均要求密钥。

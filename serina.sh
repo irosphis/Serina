@@ -57,7 +57,7 @@ inference_defaults() {
 }
 
 prepare_aurex() {
-    local rev=2bf313bc19fcb9e22e2b7b07d41be8272e456a5c target=.local/src/Aurex
+    local rev=d04b20324dc886a540a3b6543ec4f28658764ea1 target=.local/src/Aurex
     local patch="$PWD/tools/aurex/iq.patch"
     if [[ ! -e $target/.git ]]; then
         git init --quiet "$target"
@@ -98,7 +98,10 @@ select_gpu() {
     local node
     node=$(readlink -e "/dev/dri/by-path/pci-$pci-render") || fail '缺少 Intel 渲染节点'
     [[ -c "$node" && -r "$node" && -w "$node" ]] || fail "无法读写 $node"
-    export ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}"
+    local selector=level_zero:0
+    # Explicit PP needs the entire Level Zero GPU list for topology validation.
+    if [[ ${AILA_PP_DEVICES:-} == *,* ]]; then selector=level_zero:gpu; fi
+    export ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-$selector}"
 }
 
 check_sizes() {
@@ -153,11 +156,30 @@ case "${1:-help}" in
             check_sizes "$draft" models/dflash2.sizes
             SERINA_MODEL_DIR=$(realpath "$weights")
             SERINA_DRAFT_DIR=$(realpath "$draft")
-            export SERINA_MODEL_DIR SERINA_DRAFT_DIR
+            export SERINA_MODEL_DIR SERINA_DRAFT_DIR AILA_QWEN4EXP_MODEL_DIR="$SERINA_MODEL_DIR"
             export SERINA_RELEASE_CACHE="${SERINA_RELEASE_CACHE:-1}"
         fi
         if [[ $1 != test-cpu ]]; then select_gpu; arc_test_lock; fi
         arc bash /serina-src/tools/test-native.sh "$1"
+        ;;
+    test-pp)
+        # Match chunk boundaries and the CPU/GPU expert partition on both sides.
+        # The first 4000 ranked 35B experts contain exactly 2000 in each half.
+        inference_defaults
+        arc_test_lock
+        SERINA_MODEL_DIR=$(realpath "$weights")
+        export SERINA_MODEL_DIR
+        arc bash -ec '
+            cd /serina/native/build
+            cmake --build . --parallel "${SERINA_JOBS:-3}" --target AilaInterGpuTransportTests AilaQwen4ExpPpTests
+            ./AilaInterGpuTransportTests
+            gold=$(mktemp)
+            trap "unlink \"$gold\"" EXIT
+            unset AILA_PP_DEVICES AILA_PP_SPLIT AILA_Q4E_HOTSET_PROFILE
+            export AILA_PP_PREFILL_MICRO_CHUNK=256
+            AILA_Q4E_MAX_GPU_SLOTS=4000 ./AilaQwen4ExpPpTests "$SERINA_MODEL_DIR" --record "$gold"
+            AILA_ALLOW_VIRTUAL_PP=1 AILA_PP_DEVICES=0,0 AILA_PP_SPLIT=20,20 AILA_Q4E_MAX_GPU_SLOTS=2000 \
+                ./AilaQwen4ExpPpTests "$SERINA_MODEL_DIR" --verify "$gold"'
         ;;
     test-aurex)
         prepare_aurex
@@ -263,9 +285,27 @@ case "${1:-help}" in
         api_secret
         [[ -x .local/gsq-python/bin/python3 ]] || fail '请先运行 bash serina.sh api-build 安装网关'
         context=${SERINA_API_CONTEXT:-262144}
-        [[ $context =~ ^(32768|65536|131072|262144)$ ]] || fail 'SERINA_API_CONTEXT 可选 32768、65536、131072 或 262144'
+        [[ $context =~ ^(32768|65536|131072|262144|524288)$ ]] || fail 'SERINA_API_CONTEXT 可选 32768、65536、131072、262144 或 524288'
         export AILA_SERVER_EXIT_ON_WORKER_FAULT=1
-        export SERINA_FIT_OUTPUT=1
+        export SERINA_FIT_OUTPUT="${SERINA_FIT_OUTPUT:-1}"
+        export SERINA_TOOL_RECOVERY="${SERINA_TOOL_RECOVERY:-1}"
+        # Keep one active request. A suspended peer retains its prefix in host RAM.
+        # A 512K KV mirror uses over 5 GiB per session before other allocations.
+        cache_default=1
+        if (( context > 262144 )); then
+            cache_default=0
+            export AILA_Q4E_SKIP_VISION="${AILA_Q4E_SKIP_VISION:-1}"
+        fi
+        if [[ ${AILA_PP_DEVICES:-} != *,* ]]; then
+            # Single A770 + Ryzen 9955HX. Keep the original 16K device KV pool
+            # when the second cache would otherwise shrink it to 8208 tokens.
+            export AILA_Q4E_CPU_POOL_PIN="${AILA_Q4E_CPU_POOL_PIN:-0}"
+            if (( context == 262144 )); then
+                export AILA_Q4E_KV_RESIDENT_TOKENS="${AILA_Q4E_KV_RESIDENT_TOKENS:-16384}"
+            fi
+        fi
+        export AILA_Q4E_TWO_CHAT_CACHE="${AILA_Q4E_TWO_CHAT_CACHE:-$cache_default}"
+        export AILA_Q4E_RESIDENT_SESSIONS="${AILA_Q4E_RESIDENT_SESSIONS:-1}"
         chunk=${SERINA_API_CHUNK:-8192}
         [[ $chunk =~ ^[1-9][0-9]{0,3}$ && $chunk -le 8192 ]] || fail 'SERINA_API_CHUNK 应为 1 到 8192 的整数'
         exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --nf4 "$envbin" -c 'exec "$@"' serina "/serina/${native}http/AilaServer" --model "$(realpath "$weights")" --worker "/serina/${native}build/AilaWorker" \
@@ -305,6 +345,6 @@ case "${1:-help}" in
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident [--xmx-prefill]] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|xmx-on|xmx-off|nf4-enable}' ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-pp|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident [--xmx-prefill]] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|xmx-on|xmx-off|nf4-enable}' ;;
     *) fail "未知步骤 $1" ;;
 esac

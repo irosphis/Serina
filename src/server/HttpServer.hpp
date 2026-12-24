@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -38,6 +40,16 @@ struct ServerOptions {
     // Optional ONEAPI_DEVICE_SELECTOR values applied only while launching the
     // corresponding worker process (empty = inherit process environment).
     std::string llmDeviceSelector;
+    // Optional comma-separated DP worker device list (e.g. "0,1" or
+    // "level_zero:0,level_zero:1"). Empty = single LLM worker.
+    std::string dpDevices;
+    std::vector<std::string> dpDeviceSelectors;
+    std::string pdPrefillDevices;
+    std::string pdDecodeDevices;
+    std::vector<std::string> pdPrefillDeviceSelectors;
+    std::vector<std::string> pdDecodeDeviceSelectors;
+    uint32_t pdMinPrefillTokens = 256;
+    uint32_t pdPrefillSessions = 1;
     std::string mediaDeviceSelector;
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
@@ -53,6 +65,35 @@ struct ServerOptions {
     int tuiRefreshMs = 250;
     std::string attachUrl;
     uint32_t maxSessions = 4;
+    // Limit live requests with maxSessions even when the worker can retain an idle peer.
+    bool twoChatCache = false;
+    uint32_t SessionCapacity() const noexcept {
+        return twoChatCache && reuseSessions && maxSessions == 1 && backend == "qwen4exp_nf4"
+            ? 2u : maxSessions;
+    }
+    bool IsPdMode() const noexcept {
+        return !pdPrefillDeviceSelectors.empty() && !pdDecodeDeviceSelectors.empty();
+    }
+    bool IsPipelineMode() const noexcept {
+        if (const auto it = env.find("AILA_PP_DEVICES");
+            it != env.end() && it->second.find(',') != std::string::npos) {
+            return true;
+        }
+        const char* value = std::getenv("AILA_PP_DEVICES");
+        return value != nullptr && std::strchr(value, ',') != nullptr;
+    }
+    size_t WorkerCount() const noexcept {
+        if (IsPdMode()) return pdPrefillDeviceSelectors.size() + pdDecodeDeviceSelectors.size();
+        return dpDeviceSelectors.empty() ? 1u : dpDeviceSelectors.size();
+    }
+    uint32_t TotalMaxSessions() const noexcept {
+        if (IsPdMode()) return static_cast<uint32_t>(pdDecodeDeviceSelectors.size()) * maxSessions;
+        return static_cast<uint32_t>(WorkerCount()) * maxSessions;
+    }
+    uint32_t TotalSessionCapacity() const noexcept {
+        if (IsPdMode()) return static_cast<uint32_t>(pdDecodeDeviceSelectors.size()) * SessionCapacity();
+        return static_cast<uint32_t>(WorkerCount()) * SessionCapacity();
+    }
     uint32_t maxDecodeBatchSize = 4;
     uint32_t contextTokens = 4096;
     uint32_t asrMaxSeq = 4096;

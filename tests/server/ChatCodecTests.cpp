@@ -1553,6 +1553,70 @@ void ExpectToolFailure(const PreparedChat& prepared, const std::string& text, co
         "Tool failure emitted a second terminal");
 }
 
+void ToolRecovery() {
+    auto prepared = ToolOutputRequest();
+    prepared.recoverToolCalls = true;
+    prepared.chatRequest.tools.front().parameters_json =
+        R"({"properties":{"city":{"type":"string"},"day":{"type":"integer"}},"required":["city","day"]})";
+    const std::string prefix = "<tool_call>\n<function=weather>\n";
+    const std::string loose = prefix + "<parameter=city>\n123\n<parameter=day>2\n</tool_call>";
+    const std::string closed = prefix + "<parameter=city>123</parameter>\n<parameter=day>2</parameter></function></tool_call>";
+    for (const auto& body : {loose, closed}) {
+        auto plain = prepared;
+        plain.stream = false;
+        const auto result = RunOutput(plain, body, body.size());
+        const auto calls = Parse(result.completion.json)["choices"][0]["message"]["tool_calls"];
+        Expect(calls.size() == 1 && Parse(calls[0]["function"]["arguments"].asString()) ==
+            Parse(R"({"city":"123","day":2})"), "XML recovery lost argument types");
+        for (size_t n : {1, 2, 7, 512}) {
+            auto stream = RunOutput(prepared, body, n);
+            Expect(Inspect(stream.frames, true, true).toolCalls == calls, "Repaired arguments changed across SSE chunks");
+            auto thinking = prepared;
+            thinking.startsInReasoning = true;
+            thinking.chatRequest.tool_choice = aila::chat::ToolChoice::Required;
+            auto inlineRun = RunOutput(thinking, "Check it now." + body, n);
+            const auto view = Inspect(inlineRun.frames, true, true);
+            Expect(view.reasoning == "Check it now." && view.toolCalls == calls, "Inline reasoning call lost or duplicated");
+            thinking.stream = false;
+            const auto json = RunOutput(thinking, "Check it now." + body, n);
+            Expect(Parse(json.completion.json)["choices"][0]["message"]["tool_calls"] == calls,
+                   "Required call JSON and SSE disagree");
+        }
+    }
+    for (const std::string value : {"<parameter=city>A", "<parameter=city>A\n<parameter=oops>2",
+                                  "<parameter=city>A\n<parameter=city>B\n<parameter=day>2",
+                                  "<parameter=city>A\n<parameter=day>oops",
+                                  "<parameter=city>A <parameter=day>2"}) {
+        ExpectToolFailure(prepared, prefix + value + "</tool_call>", "invalid_tool_call");
+    }
+    auto thinking = prepared;
+    thinking.startsInReasoning = true;
+    auto autoRun = RunOutput(thinking, "example." + closed, 1);
+    Expect(Inspect(autoRun.frames, true, true).toolCalls.empty(), "Automatic reasoning became a call");
+    thinking.chatRequest.tool_choice = aila::chat::ToolChoice::Required;
+    ExpectToolFailure(thinking, "Check." + closed, "tool_choice_violation", wire::EndReason::Length);
+    ExpectToolFailure(thinking, "Check." + closed + " example", "tool_choice_violation");
+    ExpectToolFailure(thinking, "~~~\n" + closed, "tool_choice_violation");
+    ExpectToolFailure(thinking, "Example: " + closed, "tool_choice_violation");
+    ExpectToolFailure(thinking, "Check." + closed + "</think>no", "tool_choice_violation");
+    thinking.chatRequest.tool_choice = aila::chat::ToolChoice::Function;
+    thinking.chatRequest.tool_choice_function_name = "calc";
+    ExpectToolFailure(thinking, "Check." + closed, "tool_choice_violation");
+    thinking.chatRequest.tool_choice_function_name = "weather";
+    const auto named = RunOutput(thinking, "Check." + closed, 2);
+    Expect(Inspect(named.frames, true, true).toolCalls.size() == 1, "Named recovery did not return one call");
+    const auto quoted = RunOutput(thinking, "Example " + closed + "</think>" + loose, 1);
+    const auto quoteView = Inspect(quoted.frames, true, true);
+    Expect(quoteView.reasoning == "Example " + closed && quoteView.toolCalls.size() == 1,
+           "A quoted reasoning example was lost or duplicated as a tool");
+    auto disabled = prepared;
+    disabled.chatRequest.tool_choice = aila::chat::ToolChoice::None;
+    const auto disabledRun = RunOutput(disabled, loose, 2);
+    Expect(Inspect(disabledRun.frames, true, true).toolCalls.empty(), "Disabled tools recovered into an action");
+    prepared.allowedTools = {"calc"};
+    ExpectToolFailure(prepared, loose, "tool_choice_violation");
+}
+
 void ToolOutputPolicyAndErrors() {
     const std::string call = R"(<tool_call>{"name":"weather","arguments":{"city":"北京"}}</tool_call>)";
     auto prepared = ToolOutputRequest(); prepared.chatRequest.tool_choice = aila::chat::ToolChoice::Required;
@@ -3177,6 +3241,7 @@ int main() {
     try {
         const Fixture fixture;
         const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+            {"Schema-bound tool recovery across JSON and SSE", ToolRecovery},
             {"defaults and trusted template", [&] { DefaultsAndTemplate(fixture); }},
             {"default temperature override", [&] { DefaultTemperatureOverride(fixture); }},
             {"supported parameters and uint64 seeds", [&] { SupportedParameters(fixture); }},
@@ -3348,6 +3413,18 @@ int main() {
                 badRoleBody["messages"].append(badUser);
                 ExpectError([&] { PrepareChat(Serialize(badRoleBody), fixture.tokenizer, fixture.settings); },
                             400, "invalid_parameter", "messages[0].reasoning");
+            }},
+            {"Issue #47 trailing space and punctuation before im_end", [&] {
+                const int imEndId = fixture.hybrid.im_end_id();
+                Expect(imEndId == 248046, "Hybrid fixture im_end_id mismatch");
+                const auto settings = HybridSettings(fixture);
+                for (const std::string& content : {"Hello ", "Hello  ", "Hello !", "Hello .", "Hello ?!"}) {
+                    auto body = Request();
+                    body["messages"][0]["content"] = content;
+                    const auto prepared = PrepareChat(Serialize(body), fixture.hybrid, settings);
+                    const bool hasImEnd = std::find(prepared.promptIds.begin(), prepared.promptIds.end(), imEndId) != prepared.promptIds.end();
+                    Expect(hasImEnd, "User message '" + content + "' lost <|im_end|> special token ID");
+                }
             }}
         };
         size_t failed = 0;

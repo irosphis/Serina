@@ -1,5 +1,6 @@
 #include "ops/QsaIndexerOps.hpp"
 #include "utils/EnvUtils.hpp"
+#include "aurex/ops_qsa.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -22,7 +23,8 @@ int qsa_selector_mode(Context& ctx, int topk, int ratio, int blocks) {
     if (mode >= 0) return mode;
     // A770/Level Zero, Qwen's 512-block budget, through 262K visible tokens.
     // Cache device identification per Context, never in a process-global device flag.
-    if (topk != 512 || ratio != 4 || blocks > 65536) return 0;
+    // Supports up to 262144 blocks (1M tokens); radix kernel uses 32-bit int indices throughout.
+    if (topk != 512 || ratio != 4 || blocks > 262144) return 0;
     return ctx.workspace<QsaSelectorPolicy>().mode;
 }
 
@@ -51,6 +53,367 @@ inline bool qsa_candidate_is_worse(std::uint32_t a_key, int a_id, std::uint32_t 
 // Exact integer-key selection. Each subgroup owns a histogram to bound local
 // atomic contention; all lanes participate in digit scans and stable compaction.
 // Output remains ascending by block ID, including ties at the cutoff.
+// In-SLM bitonic sort (ascending) for power-of-two size N (up to 4096) with wg=256 threads.
+inline void slm_bitonic_sort_asc(
+    const sycl::local_accessor<int, 1>& arr, int N, int lid, int wg,
+    const sycl::group<1>& group) {
+    for (int k = 2; k <= N; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = lid; i < N; i += wg) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int a = arr[i];
+                    const int b = arr[ixj];
+                    const bool asc = ((i & k) == 0);
+                    if (asc ? (a > b) : (a < b)) {
+                        arr[i] = b;
+                        arr[ixj] = a;
+                    }
+                }
+            }
+            sycl::group_barrier(group);
+        }
+    }
+}
+
+// Fast 2-pass 12-bit SLM-compacted coalesced Top-K block selector (wg=256, 1..512 topk).
+// Uses zero work-group SYCL collectives (only explicit SLM + group_barrier) to avoid
+// IGC DG2 control-flow linearization bugs with early returns and large SLM.
+void qsa_radix_select_blocks_12bit_fast(
+    Context& ctx, const float* scores, int* output,
+    int queries, int score_stride, int start_pos, int topk, int ratio,
+    size_t output_stride, int* valid_counts) {
+    constexpr int wg = 256;
+    constexpr int kBins12 = 4096;
+    constexpr int kSlmCap = 4096;
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<std::uint32_t, 1> slm_u32(sycl::range<1>(kSlmCap), cgh);
+        sycl::local_accessor<int, 1> slm_i32(sycl::range<1>(kSlmCap), cgh);
+        sycl::local_accessor<int, 1> slm_out(sycl::range<1>(512), cgh);
+        sycl::local_accessor<int, 1> slm_meta(sycl::range<1>(320), cgh);
+        cgh.parallel_for(sycl::nd_range<1>(size_t(queries) * wg, wg),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int lid = item.get_local_id(0);
+                const int row = item.get_group(0);
+                const auto group = item.get_group();
+                const int length = start_pos + row + 1;
+                const int blocks = length / ratio;
+                const int tail = length % ratio;
+                const int selected = sycl::min(blocks, topk);
+                const float* sc = scores + size_t(row) * score_stride;
+                int* out = output + size_t(row) * output_stride;
+
+                if (valid_counts && lid == 0) {
+                    valid_counts[2 * row] = selected;
+                    valid_counts[2 * row + 1] = tail;
+                }
+                if (lid < tail) out[selected + lid] = blocks * ratio + lid;
+                if (blocks <= topk) {
+                    for (int b = lid; b < blocks; b += wg) out[b] = b;
+                    return;
+                }
+
+                // Pass 1: 12-bit coarse histogram (4096 bins in slm_u32[0..4095]).
+                for (int i = lid; i < kBins12; i += wg) slm_u32[i] = 0u;
+                sycl::group_barrier(group);
+
+                for (int b = lid * 4; b < blocks; b += wg * 4) {
+                    if (b + 4 <= blocks) {
+                        sycl::vec<float, 4> vals;
+                        vals.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                            sycl::access::decorated::no>(sc + b));
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const std::uint32_t bin = qsa_score_order_key(vals[j]) >> 20;
+                            sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_u32[bin]).fetch_add(1u);
+                        }
+                    } else {
+                        for (int j = 0; b + j < blocks; ++j) {
+                            const std::uint32_t bin = qsa_score_order_key(sc[b + j]) >> 20;
+                            sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_u32[bin]).fetch_add(1u);
+                        }
+                    }
+                }
+                sycl::group_barrier(group);
+
+                // Descending reduction over 4096 bins (16 bins per thread -> 256 sums in slm_meta[64..319]).
+                int my_sum = 0;
+                const int desc_base = lid * 16;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    my_sum += static_cast<int>(slm_u32[4095 - (desc_base + j)]);
+                }
+                slm_meta[64 + lid] = my_sum;
+                sycl::group_barrier(group);
+
+                if (lid == 0) {
+                    int acc = 0;
+                    int found_bin = 0;
+                    int found_gt = 0;
+                    int found_eq = blocks;
+                    for (int t = 0; t < wg; ++t) {
+                        const int s = slm_meta[64 + t];
+                        if (acc + s >= topk) {
+                            const int tb = t * 16;
+                            for (int j = 0; j < 16; ++j) {
+                                const int bin = 4095 - (tb + j);
+                                const int c = static_cast<int>(slm_u32[bin]);
+                                if (acc + c >= topk) {
+                                    found_bin = bin;
+                                    found_gt = acc;
+                                    found_eq = c;
+                                    break;
+                                }
+                                acc += c;
+                            }
+                            break;
+                        }
+                        acc += s;
+                    }
+                    slm_meta[0] = found_bin;
+                    slm_meta[1] = found_gt;
+                    slm_meta[2] = found_eq;
+                    slm_meta[3] = 0; // cand_cnt
+                    slm_meta[4] = 0; // gt_cnt (read-only after Collect-gt barrier!)
+                    slm_meta[5] = 0; // eq_cnt
+                    slm_meta[8] = 0; // tie_write_cnt (separate from slm_meta[4] to prevent race!)
+                }
+                sycl::group_barrier(group);
+
+                const std::uint32_t cutoff_bin = static_cast<std::uint32_t>(slm_meta[0]);
+                const int count_gt = slm_meta[1];
+                const int count_eq = slm_meta[2];
+                const int total_cand = count_gt + count_eq;
+
+                if (total_cand <= kSlmCap) {
+                    // Fast path: Pass 2 coalesced vec4 scan compacts <= 4096 candidates into SLM.
+                    for (int b = lid * 4; b < blocks; b += wg * 4) {
+                        if (b + 4 <= blocks) {
+                            sycl::vec<float, 4> vals;
+                            vals.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(sc + b));
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const std::uint32_t key = qsa_score_order_key(vals[j]);
+                                if ((key >> 20) >= cutoff_bin) {
+                                    const int idx = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                        sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>(slm_meta[3]).fetch_add(1);
+                                    if (idx < kSlmCap) {
+                                        slm_u32[idx] = key;
+                                        slm_i32[idx] = b + j;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int j = 0; b + j < blocks; ++j) {
+                                const std::uint32_t key = qsa_score_order_key(sc[b + j]);
+                                if ((key >> 20) >= cutoff_bin) {
+                                    const int idx = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                        sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>(slm_meta[3]).fetch_add(1);
+                                    if (idx < kSlmCap) {
+                                        slm_u32[idx] = key;
+                                        slm_i32[idx] = b + j;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sycl::group_barrier(group);
+
+                    const int M = sycl::min(slm_meta[3], kSlmCap);
+                    std::uint32_t prefix = cutoff_bin << 20;
+                    std::uint32_t mask = 0xFFF00000u;
+                    int rank = topk - count_gt;
+
+                    if (count_eq == rank) {
+                        for (int i = lid; i < 512; i += wg) {
+                            slm_out[i] = (i < M) ? slm_i32[i] : 0x7FFFFFFF;
+                        }
+                        sycl::group_barrier(group);
+                        slm_bitonic_sort_asc(slm_out, 512, lid, wg, group);
+                        for (int i = lid; i < topk; i += wg) out[i] = slm_out[i];
+                        return;
+                    }
+
+                    // Refine remaining 20 bits (5 passes x 4 bits) purely in SLM.
+                    for (int shift = 16; shift >= 0; shift -= 4) {
+                        if (lid < 16) slm_meta[16 + lid] = 0;
+                        sycl::group_barrier(group);
+                        for (int i = lid; i < M; i += wg) {
+                            const std::uint32_t key = slm_u32[i];
+                            if ((key & mask) == prefix) {
+                                const int bin = static_cast<int>((key >> shift) & 0xFu);
+                                sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                    sycl::memory_scope::work_group,
+                                    sycl::access::address_space::local_space>(slm_meta[16 + bin]).fetch_add(1);
+                            }
+                        }
+                        sycl::group_barrier(group);
+                        if (lid == 0) {
+                            int acc = 0;
+                            int digit = 0;
+                            for (int b = 15; b >= 0; --b) {
+                                const int c = slm_meta[16 + b];
+                                if (acc + c >= rank) { digit = b; break; }
+                                acc += c;
+                            }
+                            slm_meta[6] = digit;
+                            slm_meta[7] = acc;
+                        }
+                        sycl::group_barrier(group);
+                        prefix |= (static_cast<std::uint32_t>(slm_meta[6]) << shift);
+                        mask |= (0xFu << shift);
+                        rank -= slm_meta[7];
+                    }
+
+                    // Collect strictly greater IDs into slm_out and count exact-equal ties.
+                    for (int i = lid; i < 512; i += wg) slm_out[i] = 0x7FFFFFFF;
+                    sycl::group_barrier(group);
+                    for (int i = lid; i < M; i += wg) {
+                        const std::uint32_t key = slm_u32[i];
+                        if (key > prefix) {
+                            const int dst = sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_meta[4]).fetch_add(1);
+                            if (dst < 512) slm_out[dst] = slm_i32[i];
+                        } else if (key == prefix) {
+                            sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_meta[5]).fetch_add(1);
+                        }
+                    }
+                    sycl::group_barrier(group);
+
+                    const int gt_total = sycl::min(slm_meta[4], topk);
+                    const int eq_total = slm_meta[5];
+                    const int ties_needed = topk - gt_total;
+                    if (ties_needed > 0) {
+                        if (eq_total <= ties_needed) {
+                            for (int i = lid; i < M; i += wg) {
+                                if (slm_u32[i] == prefix) {
+                                    const int dst = gt_total + sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                        sycl::memory_scope::work_group,
+                                        sycl::access::address_space::local_space>(slm_meta[8]).fetch_add(1);
+                                    if (dst < 512) slm_out[dst] = slm_i32[i];
+                                }
+                            }
+                            sycl::group_barrier(group);
+                        } else {
+                            int P = 512;
+                            while (P < M && P < kSlmCap) P <<= 1;
+                            for (int i = lid; i < P; i += wg) {
+                                if (i >= M || slm_u32[i] != prefix) {
+                                    slm_i32[i] = 0x7FFFFFFF;
+                                }
+                            }
+                            sycl::group_barrier(group);
+                            slm_bitonic_sort_asc(slm_i32, P, lid, wg, group);
+                            for (int i = lid; i < ties_needed; i += wg) {
+                                slm_out[gt_total + i] = slm_i32[i];
+                            }
+                            sycl::group_barrier(group);
+                        }
+                    }
+                    slm_bitonic_sort_asc(slm_out, 512, lid, wg, group);
+                    for (int i = lid; i < topk; i += wg) out[i] = slm_out[i];
+                    return;
+                }
+
+                // Fallback path (>4096 candidates in cutoff 12-bit bin, e.g., all-equal scores).
+                std::uint32_t prefix = cutoff_bin << 20;
+                std::uint32_t mask = 0xFFF00000u;
+                int rank = topk - count_gt;
+                for (int shift = 16; shift >= 0; shift -= 4) {
+                    if (lid < 16) slm_meta[16 + lid] = 0;
+                    sycl::group_barrier(group);
+                    int local_bins[16] = {0};
+                    for (int b = lid * 4; b < blocks; b += wg * 4) {
+                        if (b + 4 <= blocks) {
+                            sycl::vec<float, 4> vals;
+                            vals.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                sycl::access::decorated::no>(sc + b));
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const auto key = qsa_score_order_key(vals[j]);
+                                if ((key & mask) == prefix) ++local_bins[(key >> shift) & 0xFu];
+                            }
+                        } else {
+                            for (int j = 0; b + j < blocks; ++j) {
+                                const auto key = qsa_score_order_key(sc[b + j]);
+                                if ((key & mask) == prefix) ++local_bins[(key >> shift) & 0xFu];
+                            }
+                        }
+                    }
+                    for (int bin = 0; bin < 16; ++bin) {
+                        if (local_bins[bin] > 0) {
+                            sycl::atomic_ref<int, sycl::memory_order::relaxed,
+                                sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm_meta[16 + bin]).fetch_add(local_bins[bin]);
+                        }
+                    }
+                    sycl::group_barrier(group);
+                    if (lid == 0) {
+                        int acc = 0;
+                        int digit = 0;
+                        for (int b = 15; b >= 0; --b) {
+                            const int c = slm_meta[16 + b];
+                            if (acc + c >= rank) { digit = b; break; }
+                            acc += c;
+                        }
+                        slm_meta[6] = digit;
+                        slm_meta[7] = acc;
+                    }
+                    sycl::group_barrier(group);
+                    prefix |= (static_cast<std::uint32_t>(slm_meta[6]) << shift);
+                    mask |= (0xFu << shift);
+                    rank -= slm_meta[7];
+                }
+
+                const int per = (blocks + wg - 1) / wg;
+                const int begin = lid * per, end = sycl::min(begin + per, blocks);
+                int greater = 0, equal = 0;
+                for (int b = begin; b < end; ++b) {
+                    const auto key = qsa_score_order_key(sc[b]);
+                    greater += (key > prefix);
+                    equal += (key == prefix);
+                }
+                slm_meta[64 + lid] = greater;
+                slm_i32[lid] = equal;
+                sycl::group_barrier(group);
+                if (lid == 0) {
+                    int eq_before = 0;
+                    int out_off = 0;
+                    for (int t = 0; t < wg; ++t) {
+                        const int cg = slm_meta[64 + t];
+                        const int ce = slm_i32[t];
+                        const int rem = rank - eq_before;
+                        const int tt = rem <= 0 ? 0 : (ce < rem ? ce : rem);
+                        slm_meta[64 + t] = out_off;
+                        slm_i32[t] = tt;
+                        eq_before += ce;
+                        out_off += cg + tt;
+                    }
+                }
+                sycl::group_barrier(group);
+                int offset = slm_meta[64 + lid];
+                int ties = slm_i32[lid];
+                for (int b = begin; b < end; ++b) {
+                    const auto key = qsa_score_order_key(sc[b]);
+                    if (key > prefix || (key == prefix && ties > 0)) {
+                        out[offset++] = b;
+                        if (key == prefix) --ties;
+                    }
+                }
+            });
+    });
+}
+
 template <int Bits, int LoadWidth = 1>
 void qsa_radix_select_blocks(Context& ctx, const float* scores, int* output,
     int queries, int score_stride, int start_pos, int topk, int ratio,
@@ -1574,6 +1937,9 @@ int qsa_select_topk_blocks(
         else if (selector == 3)
             qsa_radix_select_blocks<8>(ctx, scores.data_as<float>(), active_blocks_out.data_as<int>(),
                 1, num_complete_blocks, cached_len - 1, block_topk, compress_ratio, 0, nullptr);
+        else if (block_topk <= 512)
+            qsa_radix_select_blocks_12bit_fast(ctx, scores.data_as<float>(), active_blocks_out.data_as<int>(),
+                1, num_complete_blocks, cached_len - 1, block_topk, compress_ratio, 0, nullptr);
         else
             qsa_radix_select_blocks<8, 4>(ctx, scores.data_as<float>(), active_blocks_out.data_as<int>(),
                 1, num_complete_blocks, cached_len - 1, block_topk, compress_ratio, 0, nullptr);
@@ -2541,73 +2907,114 @@ void qsa_compute_block_scores_compressed_batched(
     constexpr int kNumHeads = 4;
     constexpr float inv_sqrt_d = 0.08838834764831845f;
 
+    static const bool s_xmx_scores = aila::env::read_flag("AILA_QSA_XMX_BLOCK_SCORES", true);
     static const bool s_fast_scores = aila::env::read_flag("AILA_QSA_FAST_BLOCK_SCORES", true);
+    if (s_fast_scores && s_xmx_scores && query_count >= 4 && max_complete_blocks >= 64) {
+        aurex::qsa_block_scores_xmx(ctx.queue(), q_ptr, comp_k_ptr, scores_ptr,
+                                   query_count, max_complete_blocks, compress_ratio, start_pos);
+        return;
+    }
     if (s_fast_scores) {
-        // 8 blocks per 128-thread work-group (8 sub-groups of 16 lanes):
-        // Q[4, 128] is staged into SLM once per 8 blocks (8x fewer Q global loads),
-        // compressed_k is loaded via vec<bf16, 8>, and each sub-group reduces its block
-        // via pure register shuffles (zero work-group reduction barriers).
+        // 2D Tiled kernel: 16 queries x 8 blocks per 128-thread work-group (8 sub-groups of 16 lanes).
+        // Each sub-group loads compressed_k[b] ONCE into 8 FP32 registers and reuses it across up to
+        // 16 queries staged in 16 KB BF16 SLM, cutting compressed_k HBM traffic by 16x at 256K-512K
+        // while keeping exact FP32 accumulation order and <=16 GRF registers per lane (0 spill).
         constexpr int kBlocksPerWg = 8;
+        constexpr int kQueriesPerWg = 16;
         const int block_tiles = (max_complete_blocks + kBlocksPerWg - 1) / kBlocksPerWg;
+        const int query_tiles = (query_count + kQueriesPerWg - 1) / kQueriesPerWg;
         ctx.queue().submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> q_slm(sycl::range<1>(kNumHeads * kHeadDim), cgh);
+            sycl::local_accessor<bf16, 1> q_slm(
+                sycl::range<1>(kQueriesPerWg * kNumHeads * kHeadDim), cgh);
             cgh.parallel_for(
-                sycl::nd_range<1>(static_cast<size_t>(query_count) * block_tiles * kWgSize, kWgSize),
+                sycl::nd_range<1>(static_cast<size_t>(query_tiles) * block_tiles * kWgSize, kWgSize),
                 [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
                     auto sg = item.get_sub_group();
                     const int group = item.get_group(0);
-                    const int query = group / block_tiles;
+                    const int q_tile = group / block_tiles;
                     const int b_tile = group % block_tiles;
                     const int lid = item.get_local_id(0);
                     const int sg_id = lid >> 4;
                     const int lane = lid & 15;
                     const int b = b_tile * kBlocksPerWg + sg_id;
+                    const int q_start = q_tile * kQueriesPerWg;
+                    const int q_cnt = sycl::min(kQueriesPerWg, query_count - q_start);
 
-                    const int pos = start_pos + query;
-                    const int visible_len = pos + 1;
-                    const int num_complete_blocks = visible_len / compress_ratio;
-                    const size_t q_base = static_cast<size_t>(query) * (kNumHeads * kHeadDim);
-
-                    #pragma unroll
-                    for (int h = 0; h < kNumHeads; ++h) {
-                        q_slm[h * kHeadDim + lid] = static_cast<float>(q_ptr[q_base + h * kHeadDim + lid]);
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
-
-                    if (b >= max_complete_blocks) return;
-                    if (b >= num_complete_blocks) {
-                        if (lane == 0) {
-                            scores_ptr[static_cast<size_t>(query) * max_complete_blocks + b] = -1e30f;
+                    // Early skip if every query in this tile is causally before the earliest block in b_tile.
+                    const int tile_max_visible_blocks = (start_pos + q_start + q_cnt) / compress_ratio;
+                    if (b_tile * kBlocksPerWg >= tile_max_visible_blocks) {
+                        if (b < max_complete_blocks && lane == 0) {
+                            for (int qi = 0; qi < q_cnt; ++qi) {
+                                scores_ptr[static_cast<size_t>(q_start + qi) * max_complete_blocks + b] = -1e30f;
+                            }
                         }
                         return;
                     }
 
+                    // Cooperatively load q_cnt queries (q_cnt * 512 bf16) into SLM via vec<bf16, 8>.
+                    const int total_vec8 = (q_cnt * kNumHeads * kHeadDim) / 8;
+                    const auto* q_src8 = reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                        q_ptr + static_cast<size_t>(q_start) * (kNumHeads * kHeadDim));
+                    auto* q_slm8 = reinterpret_cast<sycl::vec<bf16, 8>*>(
+                        q_slm.template get_multi_ptr<sycl::access::decorated::no>().get());
+                    for (int idx = lid; idx < total_vec8; idx += kWgSize) {
+                        q_slm8[idx] = q_src8[idx];
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    if (b >= max_complete_blocks) return;
+                    if (b >= tile_max_visible_blocks) {
+                        if (lane == 0) {
+                            for (int qi = 0; qi < q_cnt; ++qi) {
+                                scores_ptr[static_cast<size_t>(q_start + qi) * max_complete_blocks + b] = -1e30f;
+                            }
+                        }
+                        return;
+                    }
+
+                    // Load compressed_k[b] ONCE into registers for all q_cnt queries.
                     const int d_base = lane * 8;
                     const auto kv8 = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
                         comp_k_ptr + static_cast<size_t>(b) * kHeadDim + d_base);
-                    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                    float kf[8];
                     #pragma unroll
-                    for (int u = 0; u < 8; ++u) {
-                        const float kl = static_cast<float>(kv8[u]);
-                        const int d = d_base + u;
-                        p0 += q_slm[0 * kHeadDim + d] * kl;
-                        p1 += q_slm[1 * kHeadDim + d] * kl;
-                        p2 += q_slm[2 * kHeadDim + d] * kl;
-                        p3 += q_slm[3 * kHeadDim + d] * kl;
-                    }
+                    for (int u = 0; u < 8; ++u) kf[u] = static_cast<float>(kv8[u]);
 
-                    const float dot0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>());
-                    const float dot1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>());
-                    const float dot2 = sycl::reduce_over_group(sg, p2, sycl::plus<float>());
-                    const float dot3 = sycl::reduce_over_group(sg, p3, sycl::plus<float>());
-
-                    if (lane == 0) {
-                        const float r0 = sycl::fmax(0.0f, dot0);
-                        const float r1 = sycl::fmax(0.0f, dot1);
-                        const float r2 = sycl::fmax(0.0f, dot2);
-                        const float r3 = sycl::fmax(0.0f, dot3);
-                        scores_ptr[static_cast<size_t>(query) * max_complete_blocks + b] =
-                            (r0 + r1 + r2 + r3) * inv_sqrt_d;
+                    for (int qi = 0; qi < q_cnt; ++qi) {
+                        const int query = q_start + qi;
+                        const int num_complete_blocks = (start_pos + query + 1) / compress_ratio;
+                        if (b >= num_complete_blocks) {
+                            if (lane == 0) {
+                                scores_ptr[static_cast<size_t>(query) * max_complete_blocks + b] = -1e30f;
+                            }
+                            continue;
+                        }
+                        const size_t slm_q_vec_base = static_cast<size_t>(qi) * (kNumHeads * (kHeadDim / 8));
+                        const auto q0 = q_slm8[slm_q_vec_base + 0 * (kHeadDim / 8) + lane];
+                        const auto q1 = q_slm8[slm_q_vec_base + 1 * (kHeadDim / 8) + lane];
+                        const auto q2 = q_slm8[slm_q_vec_base + 2 * (kHeadDim / 8) + lane];
+                        const auto q3 = q_slm8[slm_q_vec_base + 3 * (kHeadDim / 8) + lane];
+                        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                        #pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            const float kl = kf[u];
+                            p0 += static_cast<float>(q0[u]) * kl;
+                            p1 += static_cast<float>(q1[u]) * kl;
+                            p2 += static_cast<float>(q2[u]) * kl;
+                            p3 += static_cast<float>(q3[u]) * kl;
+                        }
+                        const float dot0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>());
+                        const float dot1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>());
+                        const float dot2 = sycl::reduce_over_group(sg, p2, sycl::plus<float>());
+                        const float dot3 = sycl::reduce_over_group(sg, p3, sycl::plus<float>());
+                        if (lane == 0) {
+                            const float r0 = sycl::fmax(0.0f, dot0);
+                            const float r1 = sycl::fmax(0.0f, dot1);
+                            const float r2 = sycl::fmax(0.0f, dot2);
+                            const float r3 = sycl::fmax(0.0f, dot3);
+                            scores_ptr[static_cast<size_t>(query) * max_complete_blocks + b] =
+                                (r0 + r1 + r2 + r3) * inv_sqrt_d;
+                        }
                     }
                 });
         });
@@ -2717,6 +3124,9 @@ void qsa_select_topk_blocks_batched(
                 start_pos, block_topk, compress_ratio, out_stride, valid_counts_ptr);
         else if (selector == 3)
             qsa_radix_select_blocks<8>(ctx, scores_ptr, out_ptr, query_count, max_complete_blocks,
+                start_pos, block_topk, compress_ratio, out_stride, valid_counts_ptr);
+        else if (block_topk <= 512)
+            qsa_radix_select_blocks_12bit_fast(ctx, scores_ptr, out_ptr, query_count, max_complete_blocks,
                 start_pos, block_topk, compress_ratio, out_stride, valid_counts_ptr);
         else
             qsa_radix_select_blocks<8, 4>(ctx, scores_ptr, out_ptr, query_count, max_complete_blocks,

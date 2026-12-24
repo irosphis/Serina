@@ -1,12 +1,12 @@
 # 64 GiB 内存与双 A770 升级选型
 
-2026-12-15。下表为文件体积与容量规划。当前实测硬件只有一张 A770，不能据此预测双卡速度。按单人、纯文本、4K 至 8K 上下文考虑。表中的 GB 按十进制计，1 GiB 约等于 1.074 GB。
+候选权重大小核对日期为 2026-12-15。下表为文件体积与容量规划。当前实测硬件只有一张 A770，不能据此预测双卡速度。按单人、纯文本、4K 至 8K 上下文考虑。表中的 GB 按十进制计，1 GiB 约等于 1.074 GB。
 
 ## 建议优先级
 
 1. **日常使用**。先用 Qwen3.5-35B-A3B Q6 验证双卡分层，让主要权重留在显卡上。在相同提示和生成长度下比较单卡与双卡，检查两张卡的显存余量和每词元能耗。需要更长上下文时试 Q5。
 2. **编程**。试 Qwen3-Coder-Next 80B Q4，部分专家放系统内存。要同时测代码仓库长提示和代码生成。是否适合持续使用取决于 CPU、内存带宽和后端的算子实现。
-3. **继续使用 Qwen4**。现有 33.68 GB 的 NF4 权重可以沿用单卡 Aila。双卡另试支持分层的 GGUF 引擎，检查能否把 PLE 留在主存。量化不同，无法只看速度判断哪种引擎更快。
+3. **继续使用 Qwen4**。现有 33.68 GB 的 NF4 权重可以直接沿用。升级双卡后先验证 Serina 的分层执行，再按需要比较 GGUF 引擎。量化不同，无法只看速度判断哪种引擎更快。
 
 ## 可选模型
 
@@ -26,6 +26,14 @@
 
 ## 双卡的实现条件
 
-两张卡各自分配显存。当前 Serina 的 Aila 进程使用一个 SYCL 设备。将硬件升级到两张卡以后，可用 [llama.cpp SYCL](https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/SYCL.md) 枚举两张卡，然后按[多 GPU 使用说明](https://github.com/ggml-org/llama.cpp/blob/master/docs/multi-gpu.md)尝试指定两个设备、按层切分。先确认每张卡分到的层数以及显存占用，再测速度。
+Serina 已合入 Aila 的[流水线并行](multi-gpu.md)。在当前单卡上，`bash serina.sh test-pp` 使用两个逻辑阶段检查传输、截断续写、批量解码和预填充的逐词一致性。测试参数只在该命令内生效。结果和限制见[本机验证](Qwen4Exp_A770.md#serina-nf4-service-on-the-a770)。
+
+安装两张 A770 后，先执行 `ONEAPI_DEVICE_SELECTOR=level_zero:gpu bash serina.sh probe` 核对设备编号。确认编号 0 和 1 均为目标独显后，在停止 API 的情况下试跑以下命令。每张卡运行 20 层，共用同一套模型文件。
+
+```bash
+AILA_PP_DEVICES=0,1 AILA_PP_SPLIT=20,20 SERINA_ACCEL=plain bash serina.sh smoke
+```
+
+通过后，可在用户服务的 `[Service]` 配置段设置 `Environment=AILA_PP_DEVICES=0,1` 和 `Environment=AILA_PP_SPLIT=20,20`，重启后检查日志中各阶段绑定的设备。撤销时移除这两项并重启。请保留默认的重复设备检查。上游双卡成绩来自 Windows 主机，Linux 的传输和内存占用仍须在两张实体卡上测量。
 
 购买前要核对主板第二个插槽的实际通道数、插槽间距、电源和散热。若双卡分层的单请求延迟不理想，也可以每张卡运行独立任务。双卡测试要按各自的 PCI 地址记录两套功耗与温度。当前采样工具只测指定的一张卡。

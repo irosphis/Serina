@@ -144,7 +144,7 @@ def command(path, sock):
     ]
 
 
-def normalize(data):
+def normalize(data, context=CONTEXT):
     if not isinstance(data, dict) or data.get("model") != "serina":
         raise ValueError("Expected model serina")
     if not isinstance(data.get("messages"), list) or not data["messages"]:
@@ -185,8 +185,8 @@ def normalize(data):
             ):
                 raise ValueError("Text messages only")
     limits = [data[k] for k in ("max_tokens", "max_completion_tokens") if data.get(k) is not None]
-    if len(limits) > 1 or any(type(v) is not int or v < 1 or v > CONTEXT for v in limits):
-        raise ValueError("Set at most one token limit, from 1 to 262144")
+    if len(limits) > 1 or any(type(v) is not int or v < 1 or v > context for v in limits):
+        raise ValueError(f"Set at most one token limit, from 1 to {context}")
     if limits:
         body["max_tokens"] = limits[0]
     effort = data.get("reasoning_effort") or ""
@@ -200,7 +200,7 @@ def normalize(data):
         for k in ("max_thinking_tokens", "thinking_budget", "thinking_budget_tokens")
         if data.get(k) is not None and data[k] != -1
     ]
-    if len(budgets) > 1 or any(type(v) is not int or v < 0 or v > CONTEXT for v in budgets):
+    if len(budgets) > 1 or any(type(v) is not int or v < 0 or v > context for v in budgets):
         raise ValueError("Invalid thinking budget")
     if enabled is None:
         enabled = bool(effort or budgets)
@@ -264,7 +264,7 @@ def gateway(client, key, native=None):
     async def chat(request):
         try:
             data = await request.json()
-            params = normalize(data)
+            params = normalize(data, public["data"][0]["context_length"])
             if isinstance(native, NF4):
                 for field in ("top_k", "repetition_penalty"):
                     if data.get(field) is not None:

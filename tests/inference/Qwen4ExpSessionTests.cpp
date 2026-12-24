@@ -1,5 +1,6 @@
 #include "inference/Model.hpp"
 #include "inference/Request.hpp"
+#include "utils/ModelSpec.hpp"
 #include "utils/Tokenizer.hpp"
 
 #include <iostream>
@@ -19,7 +20,8 @@ void complete(const std::shared_ptr<RequestState>& request) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
+    const char* path = argc == 2 ? argv[1] : std::getenv("AILA_QWEN4EXP_MODEL_DIR");
+    if (!path || !*path) {
         std::cout << "SKIP: pass Qwen4Exp NF4 model directory\n";
         return 77;
     }
@@ -31,26 +33,42 @@ int main(int argc, char** argv) {
         options.maxSessions = 3;
         options.maxRecurrentSnapshots = 0;
         const bool mtp = std::getenv("AILA_Q4E_SERVER_MTP") && std::atoi(std::getenv("AILA_Q4E_SERVER_MTP")) != 0;
-        const size_t reservation = 121675776 + (mtp ? 128 * 2304 + 32 * 256 + 20480 : 0);
+        ModelSpec spec;
+        std::string error;
+        if (!aila::modelspec::load_from_dir(path, spec, &error)) throw std::runtime_error(error);
+        const auto& config = spec.qwen4exp_text;
+        // Independent BF16 ledger for the 35B and 80B checkpoint geometries.
+        const size_t full = config.num_hidden_layers / 4;
+        const size_t channels = (2 * 16 + config.linear_num_value_heads) * 128;
+        const size_t recurrent = 3 * full * (config.linear_num_value_heads * 128 * 128 + 3 * channels) * sizeof(float);
+        const size_t ple = 9 * config.hc_count * config.hidden_size * sizeof(float);
+        const size_t kv = full * 128 * 2 * 2 * 256 * 2;
+        const size_t indexer = full * (128 + 32) * 128 * 2;
+        const size_t reservation = recurrent + ple + kv + indexer + (mtp ? 128 * 2304 + 32 * 256 + 20480 : 0);
         // Exactly two sessions fit the device reservation budget.
         options.maxSessionCacheBytes = 2 * reservation;
-        auto model = LoadedModel::LoadQwen4ExpNf4(runtime, argv[1], options);
+        auto model = LoadedModel::LoadQwen4ExpNf4(runtime, path, options);
         expect(model->SessionReservationBytes() == reservation, "Device reservation mismatch");
-        expect(model->SessionHostReservationBytes() == 117669888, "Host reservation mismatch");
+        expect(model->SessionHostReservationBytes() == recurrent, "Host reservation mismatch");
         const auto baseline = runtime->Memory();
         auto first = model->CreateSession();
         auto second = model->CreateSession();
         expect(first->CacheBytes() == model->SessionReservationBytes(), "Actual cache differs from reservation");
         expect(runtime->Memory().currentBytes == baseline.currentBytes + 2 * first->CacheBytes(),
                "Session allocations differ from reservation");
-        expect(!first->DecodeBatchKey(), "Qwen4Exp must not join cross-session decode batch");
+        if (mtp) {
+            expect(!first->DecodeBatchKey(), "Single-stage MTP cannot share ordinary decode batches");
+        } else {
+            expect(first->DecodeBatchKey() && first->DecodeBatchKey() == second->DecodeBatchKey(),
+                   "Matching ordinary Qwen4Exp sessions must share a batch key");
+        }
         bool limited = false;
         try { auto third = model->CreateSession(); }
         catch (const Error& error) { limited = error.Code() == ErrorCode::ResourceLimit; }
         expect(limited && model->ActiveSessions() == 2, "Session budget admission failed");
 
         Tokenizer tokenizer;
-        expect(tokenizer.load(argv[1]), "Tokenizer failed");
+        expect(tokenizer.load(path), "Tokenizer failed");
         auto prompt = tokenizer.encode("The lighthouse overlooks the ocean. At sunrise");
         expect(!prompt.empty() && prompt.size() < 64, "Unexpected prompt size");
         const auto reference = first->ForwardLogits(prompt);

@@ -1,4 +1,4 @@
-"""Exercise 128K or 256K via local HTTP using generated records and three exact lookups."""
+"""Exercise 128K, 256K or 512K via local HTTP using generated records and three exact lookups."""
 import argparse
 import http.client
 import json
@@ -72,16 +72,20 @@ def query(groups, seed, followup=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--256k", dest="full", action="store_true", help="Test close to 262144 tokens")
+    windows = parser.add_mutually_exclusive_group()
+    for window in (256, 512):
+        windows.add_argument(f"--{window}k", dest="window", action="store_const", const=window,
+                             help=f"Test close to {window * 1024} tokens")
     args = parser.parse_args()
-    if args.full:
+    if args.window:
         # Calibrated for the pinned Qwen4 tokenizer. Reserve space for the follow-up.
-        big, ok = query(1628, 4687)
-        if not 256000 <= big < 262144:
+        groups = 1628 if args.window == 256 else 3248
+        big, ok = query(groups, 4687)
+        if not args.window * 1000 <= big < args.window * 1024:
             raise SystemExit("实际输入长度不在预期范围内。")
-        follow_ok = query(1628, 4687, followup=True)[1]
+        follow_ok = query(groups, 4687, followup=True)[1]
         if not (ok and follow_ok):
-            raise SystemExit("请检查 256K 输入的验收码或追问结果。")
+            raise SystemExit(f"请检查 {args.window}K 输入的验收码或追问结果。")
         raise SystemExit(0)
     n, small_ok = query(48, 2718)
     medium_n, medium_ok = query(round(48 * 32000 / n), 9204)

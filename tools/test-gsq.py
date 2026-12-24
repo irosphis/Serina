@@ -391,6 +391,13 @@ class NF4Tests(unittest.IsolatedAsyncioTestCase):
         self.worker.busy = True
         self.assertEqual((await self.post()).status, 429)
 
+    async def test_nf4_window_follows_loaded_model(self):
+        for size in (32768, 262144, 524288):
+            self.worker.model["context_length"] = size
+            self.assertEqual((await self.post(max_tokens=size)).status, 200)
+            self.assertEqual((await self.post(max_tokens=size + 1)).status, 400)
+            self.assertEqual((await self.post(thinking_budget=size + 1)).status, 400)
+
     async def test_nf4_search(self):
         pages = [("Title", "text", "https://example.org/")]
         with patch.object(api.gsq_search, "search", AsyncMock(return_value=pages)) as search:

@@ -230,19 +230,20 @@ void test_real_qwen4exp_modelspec_if_present() {
     bool ok = aila::modelspec::load_from_dir(model_dir, spec, &err);
     expect(ok, "failed to load real config.json: " + err);
     expect(spec.family == ModelFamily::Qwen4Exp, "real model family should be Qwen4Exp");
-    expect(spec.model_type == "qwen4_exp", "real model_type mismatch");
+    const bool small = spec.model_type == "qwen4_moe" || spec.model_type == "qwen4_moe_text";
+    expect(small || spec.model_type == "qwen4_exp" || spec.model_type == "qwen4_exp_text", "real model_type mismatch");
 
     const auto& cfg = spec.qwen4exp_text;
-    expect(cfg.hidden_size == 2560, "real hidden_size mismatch");
-    expect(cfg.num_attention_heads == 24, "real num_attention_heads mismatch");
+    expect(cfg.hidden_size == (small ? 2048 : 2560), "real hidden_size mismatch");
+    expect(cfg.num_attention_heads == (small ? 16 : 24), "real num_attention_heads mismatch");
     expect(cfg.num_key_value_heads == 2, "real num_key_value_heads mismatch");
     expect(cfg.head_dim == 256, "real head_dim mismatch");
-    expect(cfg.num_hidden_layers == 48, "real num_hidden_layers mismatch");
+    expect(cfg.num_hidden_layers == (small ? 40 : 48), "real num_hidden_layers mismatch");
     expect(cfg.hc_count == 4, "real hc_count mismatch");
-    expect(cfg.hc_lowrank == 320, "real hc_lowrank mismatch");
-    expect(cfg.num_experts == 512, "real num_experts mismatch");
-    expect(cfg.num_experts_per_tok == 10, "real num_experts_per_tok mismatch");
-    expect(cfg.layer_types.size() == 48, "real layer_types size mismatch");
+    expect(cfg.hc_lowrank == (small ? 256 : 320), "real hc_lowrank mismatch");
+    expect(cfg.num_experts == (small ? 256 : 512), "real num_experts mismatch");
+    expect(cfg.num_experts_per_tok == (small ? 8 : 10), "real num_experts_per_tok mismatch");
+    expect(cfg.layer_types.size() == (small ? 40u : 48u), "real layer_types size mismatch");
     expect(cfg.output_gate_type == "sigmoid", "real output_gate_type mismatch");
     expect(is_exact_qwen4exp_text_spec(cfg), "real is_exact_qwen4exp_text_spec should be true");
 

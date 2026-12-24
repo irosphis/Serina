@@ -247,12 +247,69 @@ void TestQwen4ExpSessionMemory() {
            "256K stream must address all blocks without expanding the resident pool");
     const auto at128 = aila::memory::qwen4exp_session_memory(small, 131072, 0, 1, resident);
     const auto at256 = aila::memory::qwen4exp_session_memory(small, 262144, 0, 1, resident);
+    const auto at512 = aila::memory::qwen4exp_session_memory(small, 524288, 0, 1, resident);
+    Expect(at512.hostBytes - at256.hostBytes == 2600 * mib &&
+           at512.deviceBytes - at256.deviceBytes == 160 * mib + 10 * 65536 * sizeof(int32_t),
+           "512K must grow the host mirror and maps without doubling the resident KV pool");
     Expect(aila::memory::qwen4exp_kv_bytes(small, 262144, 1).total() == 2600 * mib,
            "35B 256K host KV payload must include 2560 MiB of data and 40 MiB of scales");
     Expect(at256.hostBytes - at128.hostBytes == 1300 * mib,
            "Only the host KV payload should double at a fixed resident pool size");
     Expect(at256.deviceBytes - at128.deviceBytes == 80 * mib + 10 * 32768 * sizeof(int32_t),
            "Only compressed indexer keys and the ten block maps should grow on the GPU");
+}
+
+void TestQwen4ExpSessionResidencyPlan() {
+    using aila::memory::qwen4exp_default_requested_resident_sessions;
+    using aila::memory::qwen4exp_plan_session_residency;
+
+    // Default requested residency keeps single-stream & TWO_CHAT_CACHE at 1,
+    // while real concurrent --sessions N requests N (unless env overrides).
+    Expect(qwen4exp_default_requested_resident_sessions(1, false, 0) == 1,
+           "sessions=1 should request 1 resident session");
+    Expect(qwen4exp_default_requested_resident_sessions(2, true, 0) == 1,
+           "TWO_CHAT_CACHE (sessions=1, capacity=2) should still request 1 resident session");
+    Expect(qwen4exp_default_requested_resident_sessions(2, false, 0) == 2,
+           "concurrent sessions=2 should request 2 resident sessions");
+    Expect(qwen4exp_default_requested_resident_sessions(2, false, 1) == 1,
+           "explicit env override=1 should cap requested resident sessions to 1");
+    Expect(qwen4exp_default_requested_resident_sessions(1, false, 3) == 3,
+           "explicit env override=3 should override default");
+
+    constexpr size_t kMiB = size_t{1} << 20;
+    const size_t ceiling = 15000 * kMiB;
+    const size_t staticAlloc = 3500 * kMiB;
+    const size_t fixedReserve = 1800 * kMiB;
+    const size_t perSession = 552 * kMiB;
+    const size_t minExpert = 1024 * kMiB;
+
+    const auto p1 = qwen4exp_plan_session_residency(
+        1, ceiling, staticAlloc, fixedReserve, perSession, minExpert);
+    Expect(p1.admittedSessions == 1 && !p1.capped &&
+           p1.reservedSessionBytes == perSession &&
+           p1.expertCacheBytes == (ceiling - staticAlloc - fixedReserve - perSession),
+           "single-session plan must match exact legacy accounting");
+
+    const auto p2 = qwen4exp_plan_session_residency(
+        2, ceiling, staticAlloc, fixedReserve, perSession, minExpert);
+    Expect(p2.admittedSessions == 2 && !p2.capped &&
+           p2.reservedSessionBytes == 2 * perSession &&
+           p2.expertCacheBytes == p1.expertCacheBytes - perSession,
+           "two-session plan must deduct exactly one extra session from expert cache");
+
+    // Tight VRAM: headroom = 3000 MiB, minExpert = 1024 MiB => 1976 MiB / 552 MiB = 3 sessions fit.
+    const auto pCap = qwen4exp_plan_session_residency(
+        6, staticAlloc + fixedReserve + 3000 * kMiB, staticAlloc, fixedReserve, perSession, minExpert);
+    Expect(pCap.requestedSessions == 6 && pCap.admittedSessions == 3 && pCap.capped &&
+           pCap.reservedSessionBytes == 3 * perSession &&
+           pCap.expertCacheBytes >= minExpert,
+           "oversubscribed residency request must cap cleanly while preserving minExpertCacheBytes");
+
+    // Extreme tight VRAM: must stay safe at 1 session and minExpertCacheBytes without underflow.
+    const auto pTight = qwen4exp_plan_session_residency(
+        4, staticAlloc + fixedReserve + 500 * kMiB, staticAlloc, fixedReserve, perSession, minExpert);
+    Expect(pTight.admittedSessions == 1 && pTight.capped && pTight.expertCacheBytes == minExpert,
+           "tight VRAM must fall back to 1 resident session and minimum expert cache");
 }
 
 } // namespace
@@ -264,6 +321,7 @@ int main() {
         TestInvalidAndOverflow();
         TestAllocationBudget();
         TestQwen4ExpSessionMemory();
+        TestQwen4ExpSessionResidencyPlan();
         std::cout << "Session memory reservation tests passed (known models, layer plans, overflow, allocation budgets).\n";
         return 0;
     } catch (const std::exception& error) {
