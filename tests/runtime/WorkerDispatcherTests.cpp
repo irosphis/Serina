@@ -134,7 +134,7 @@ struct EngineState {
     bool throw_on_context_length = false;
     int generate_calls = 0;
     bool generate_result = true;
-    std::string generated_text = u8"worker 输出";
+    std::string generated_text = u8"worker \u8f93\u51fa";
     TextGenerationRequest generation_request;
     int stream_calls = 0;
     uint64_t asr_stream_id = 0;
@@ -150,11 +150,11 @@ struct EngineState {
     int alignment_calls = 0;
     AlignmentRequest alignment_request;
     std::vector<AlignedWordResult> alignment_result{
-        {u8"你", 10, 20}, {u8"好", 21, 42}};
+        {u8"\u4f60", 10, 20}, {u8"\u597d", 21, 42}};
     int detection_calls = 0;
     DetectionRequest detection_request;
     std::vector<DetectionResult> detection_result{
-        {1.25f, 2.5f, 30.0f, 40.0f, 0.875f, 7, u8"交通灯"}};
+        {1.25f, 2.5f, 30.0f, 40.0f, 0.875f, 7, u8"\u4ea4\u901a\u706f"}};
 };
 
 class FakeEngine final : public WorkerEngineApi {
@@ -204,7 +204,7 @@ public:
             AilaChatStreamEvent event{};
             event.struct_size = sizeof(event);
             event.type = AILA_CHAT_STREAM_TOOL_CALL_DELTA;
-            event.text = u8"工具";
+            event.text = u8"\u5de5\u5177";
             event.tool_call_id = nullptr;
             event.tool_name = "search";
             event.arguments_delta = "";
@@ -213,7 +213,7 @@ public:
             event.tool_calls_json = nullptr;
             return structured_callback(event) ? 0 : 1;
         }
-        if (!token_callback(u8"第一")) return 1;
+        if (!token_callback(u8"\u7b2c\u4e00")) return 1;
         return token_callback(" second") ? 0 : 1;
     }
 
@@ -224,8 +224,8 @@ public:
         std::string& language) override {
         ++state_.asr_transcribe_calls;
         state_.asr_request = request;
-        callback(u8"词");
-        transcript = u8"转录";
+        callback(u8"\u8bcd");
+        transcript = u8"\u8f6c\u5f55";
         language = "Chinese";
         return true;
     }
@@ -244,8 +244,8 @@ public:
     bool transcribe_stream_get_text(
         uint64_t id, std::string& stable, std::string& partial) override {
         if (id != state_.asr_stream_id) return false;
-        stable = u8"稳定";
-        partial = u8"部分";
+        stable = u8"\u7a33\u5b9a";
+        partial = u8"\u90e8\u5206";
         return true;
     }
     bool transcribe_stream_destroy(uint64_t id) noexcept override {
@@ -321,7 +321,7 @@ void test_init_forwards_utf8_model_and_sequence_length() {
     const Frame command = request(
         41,
         "engine.init",
-        R"({"model":"C:\\模型\\qwen","maxSeqLen":8192})");
+        "{\"model\":\"C:\\\\\u6a21\u578b\\\\qwen\",\"maxSeqLen\":8192}");
 
     bool should_shutdown = false;
     const Frame response = dispatcher.dispatch(command, should_shutdown);
@@ -329,7 +329,7 @@ void test_init_forwards_utf8_model_and_sequence_length() {
     expect_response_identity(response, command, "result", name);
     expect(payload_boolean(response, "ok", name), name, "init result did not report success");
     expect(state.init_calls == 1, name, "engine init was not called exactly once");
-    expect(state.model == "C:\\模型\\qwen", name, "UTF-8 model path changed");
+    expect(state.model == "C:\\\u6a21\u578b\\qwen", name, "UTF-8 model path changed");
     expect(state.max_seq_len == 8192, name, "maxSeqLen changed");
     expect(!should_shutdown, name, "init requested shutdown");
 }
@@ -564,7 +564,7 @@ void test_generation_methods_forward_unicode_and_return_exact_attachment() {
         const Frame command = request(
             120,
             test_case.wire_method,
-            u8R"({"input":"你好 🌍","config":null})");
+            u8"{\"input\":\"\u4f60\u597d 🌍\",\"config\":null}");
 
         const Frame response = dispatcher.dispatch(command, should_shutdown);
 
@@ -579,7 +579,7 @@ void test_generation_methods_forward_unicode_and_return_exact_attachment() {
         expect(state.generation_request.method == test_case.engine_method,
                name,
                "adapter method changed");
-        expect(state.generation_request.input == u8"你好 🌍", name, "Unicode input changed");
+        expect(state.generation_request.input == u8"\u4f60\u597d 🌍", name, "Unicode input changed");
         expect(!state.generation_request.has_config, name, "NULL legacy config became present");
         expect(!state.generation_request.has_v2_config, name, "NULL V2 config became present");
     }
@@ -761,7 +761,7 @@ void test_stream_dispatcher_emits_correlated_token_and_structured_events() {
              {"generate.stream", TextGenerationMethod::GenerateStream},
              {"generate.messages_stream", TextGenerationMethod::GenerateMessagesStream}}) {
         std::vector<Frame> events;
-        const Frame command = request(170, entry.first, u8R"({"input":"流式","config":null})");
+        const Frame command = request(170, entry.first, u8"{\"input\":\"\u6d41\u5f0f\",\"config\":null}");
         const Frame response = dispatcher.dispatch_stream(
             command,
             [&](const Frame& event) { events.push_back(event); return true; },
@@ -777,7 +777,7 @@ void test_stream_dispatcher_emits_correlated_token_and_structured_events() {
         expect(payload_integer(events[0], "byteCount", name) ==
                    static_cast<int64_t>(events[0].attachment.size()),
                name, "token byteCount changed");
-        expect(attachment_string(events[0]) == u8"第一", name, "token bytes changed");
+        expect(attachment_string(events[0]) == u8"\u7b2c\u4e00", name, "token bytes changed");
         expect(state.generation_request.method == entry.second, name, "stream method changed");
     }
 
@@ -875,7 +875,7 @@ void test_asr_wire_methods_are_dispatched() {
     const Frame text_response = dispatcher.dispatch(
         request(204, "asr.stream.get_text", R"({"streamId":1})"), should_shutdown);
     expect(text_response.header.kind == "result" &&
-               attachment_string(text_response) == std::string(u8"稳定部分"),
+               attachment_string(text_response) == std::string(u8"\u7a33\u5b9a\u90e8\u5206"),
            name, "ASR stable/partial attachment changed");
     expect(payload_integer(text_response, "stableBytes", name) == 6 &&
                payload_integer(text_response, "partialBytes", name) == 6,
@@ -895,7 +895,7 @@ void test_asr_wire_methods_are_dispatched() {
     std::atomic_bool cancelled = false;
     const Frame transcription = dispatcher.dispatch_stream(
         request(207, "asr.transcribe",
-                R"({"wavPath":"C:\\音频\\说话.wav","config":null,"forcedLanguage":null,"systemPrompt":"","segmentSec":12.5,"pastTextConditioning":3})"),
+                "{\"wavPath\":\"C:\\\\\u97f3\u9891\\\\\u8bf4\u8bdd.wav\",\"config\":null,\"forcedLanguage\":null,\"systemPrompt\":\"\",\"segmentSec\":12.5,\"pastTextConditioning\":3}"),
         [&](const Frame& event) { events.push_back(event); return true; }, cancelled);
     expect(transcription.header.kind == "result" && events.size() == 1,
            name, "offline ASR did not emit token/result frames");
@@ -903,10 +903,10 @@ void test_asr_wire_methods_are_dispatched() {
                payload_integer(transcription, "languageBytes", name) == 7 &&
                payload_integer(transcription, "eventCount", name) == 2,
            name, "offline ASR result lengths/event barrier changed");
-    expect(attachment_string(transcription) == std::string(u8"转录Chinese"),
+    expect(attachment_string(transcription) == std::string(u8"\u8f6c\u5f55Chinese"),
            name, "offline ASR transcript/language attachment changed");
     expect(state.asr_transcribe_calls == 1 &&
-               state.asr_request.wav_path == u8R"(C:\音频\说话.wav)" &&
+               state.asr_request.wav_path == u8"C:\\\u97f3\u9891\\\u8bf4\u8bdd.wav" &&
                !state.asr_request.has_forced_language &&
                state.asr_request.has_system_prompt && state.asr_request.system_prompt.empty() &&
                state.asr_request.segment_sec == 12.5f &&
@@ -979,11 +979,11 @@ void test_audio_wire_methods_validate_and_preserve_binary_arguments() {
            name, "Mimi dimensions changed");
 
     const Frame embedding_response = dispatcher.dispatch(
-        request(303, "tts.extract_embedding", u8R"({"audioPath":"C:\\声音\\参考.wav"})"),
+        request(303, "tts.extract_embedding", u8"{\"audioPath\":\"C:\\\\\u58f0\u97f3\\\\\u53c2\u8003.wav\"}"),
         should_shutdown);
     expect(embedding_response.header.kind == "result" &&
                state.audio_request.method == aila::worker::AudioMethod::ExtractEmbedding &&
-               state.audio_request.audio_path == u8R"(C:\声音\参考.wav)",
+               state.audio_request.audio_path == u8"C:\\\u58f0\u97f3\\\u53c2\u8003.wav",
            name, "Unicode embedding path changed");
 
     const Frame empty_embedding_path = dispatcher.dispatch(
@@ -1013,7 +1013,7 @@ void test_tts_stream_emits_typed_audio_chunks() {
     std::vector<Frame> events;
     const Frame response = dispatcher.dispatch_stream(
         request(310, "tts.synthesize_stream",
-                u8R"({"text":"你好","referenceAudioPath":null,"speakerName":"","instructText":null,"language":"chinese","config":null})"),
+                u8"{\"text\":\"\u4f60\u597d\",\"referenceAudioPath\":null,\"speakerName\":\"\",\"instructText\":null,\"language\":\"chinese\",\"config\":null}"),
         [&](const Frame& event) { events.push_back(event); return true; }, cancelled);
     expect(response.header.kind == "result" && payload_integer(response, "status", name) == 0,
            name, "TTS stream failed");
@@ -1039,7 +1039,7 @@ void test_alignment_wire_methods_validate_and_preserve_inputs() {
     const float samples[]{0.25f, -0.5f, 1.0f};
     Frame align = request(
         320, "align",
-        u8R"({"sampleCount":3,"sampleRate":0,"elementSize":4,"byteCount":12,"text":"原文","language":"中文"})");
+        u8"{\"sampleCount\":3,\"sampleRate\":0,\"elementSize\":4,\"byteCount\":12,\"text\":\"\u539f\u6587\",\"language\":\"\u4e2d\u6587\"}");
     align.attachment.resize(sizeof(samples));
     std::memcpy(align.attachment.data(), samples, sizeof(samples));
     const Frame aligned = dispatcher.dispatch(align, should_shutdown);
@@ -1048,16 +1048,16 @@ void test_alignment_wire_methods_validate_and_preserve_inputs() {
     expect(state.alignment_request.method == AlignmentMethod::Text &&
                state.alignment_request.samples == std::vector<float>({0.25f, -0.5f, 1.0f}) &&
                state.alignment_request.sample_rate == 0 &&
-               state.alignment_request.text == u8"原文" &&
-               state.alignment_request.language == u8"中文",
+               state.alignment_request.text == u8"\u539f\u6587" &&
+               state.alignment_request.language == u8"\u4e2d\u6587",
            name, "align arguments changed");
     expect(payload_integer(aligned, "wordCount", name) == 2 &&
                payload_integer(aligned, "textByteCount", name) == 6 &&
                aligned.attachment.size() == 6,
            name, "aligned result shape changed");
-    expect(attachment_string(aligned) == u8"你好", name, "aligned result text changed");
+    expect(attachment_string(aligned) == u8"\u4f60\u597d", name, "aligned result text changed");
 
-    const std::string packed_words = std::string(u8"猫") + std::string() + u8"dog🐕";
+    const std::string packed_words = std::string(u8"\u732b") + std::string() + u8"dog🐕";
     Frame words = request(
         321, "align.words",
         R"({"sampleCount":3,"sampleRate":-1,"elementSize":4,"audioByteCount":12,"wordCount":3,"wordByteLengths":[3,0,7],"byteCount":22})");
@@ -1070,21 +1070,21 @@ void test_alignment_wire_methods_validate_and_preserve_inputs() {
     expect(state.alignment_request.method == AlignmentMethod::Words &&
                state.alignment_request.sample_rate == -1 &&
                state.alignment_request.words ==
-                   std::vector<std::string>({u8"猫", "", u8"dog🐕"}),
+                   std::vector<std::string>({u8"\u732b", "", u8"dog🐕"}),
            name, "pre-tokenized words changed");
 
     const Frame align_file_resp = dispatcher.dispatch(
         request(3210, "align.file",
-                u8R"({"wavPath":"C:\\音频\\测试.wav","text":"你好世界","language":"Chinese"})"),
+                u8"{\"wavPath\":\"C:\\\\\u97f3\u9891\\\\\u6d4b\u8bd5.wav\",\"text\":\"\u4f60\u597d\u4e16\u754c\",\"language\":\"Chinese\"}"),
         should_shutdown);
     expect(align_file_resp.header.kind == "result" && state.alignment_calls == 3,
            name, "valid align.file request failed");
     expect(state.alignment_request.method == AlignmentMethod::File &&
-               state.alignment_request.audio_path == u8R"(C:\音频\测试.wav)" &&
-               state.alignment_request.text == u8"你好世界" &&
+               state.alignment_request.audio_path == u8"C:\\\u97f3\u9891\\\u6d4b\u8bd5.wav" &&
+               state.alignment_request.text == u8"\u4f60\u597d\u4e16\u754c" &&
                state.alignment_request.language == "Chinese",
            name, "align.file arguments changed");
-    expect(attachment_string(align_file_resp) == u8"你好", name, "align.file attachment changed");
+    expect(attachment_string(align_file_resp) == u8"\u4f60\u597d", name, "align.file attachment changed");
 
     Frame bad_align_file = request(
         3211, "align.file",
@@ -1187,14 +1187,14 @@ void test_detection_wire_methods_use_attachments_and_bounded_json() {
     bool should_shutdown = false;
 
     Frame file = request(500, "vision.detect_file",
-        R"({"path":"图像.jpg","confidenceThreshold":0.25,"maxDetections":17})");
+        "{\"path\":\"\u56fe\u50cf.jpg\",\"confidenceThreshold\":0.25,\"maxDetections\":17}");
     Frame response = dispatcher.dispatch(file, should_shutdown);
     expect(response.header.kind == "result", name, "file detection failed");
     expect(state.detection_request.method == DetectionMethod::File &&
-               state.detection_request.path == u8"图像.jpg" &&
+               state.detection_request.path == u8"\u56fe\u50cf.jpg" &&
                state.detection_request.config.max_detections == 17,
            name, "file request was not preserved");
-    expect(response.header.payload_json.find(u8"交通灯") != std::string::npos,
+    expect(response.header.payload_json.find(u8"\u4ea4\u901a\u706f") != std::string::npos,
            name, "UTF-8 detection result was not serialized");
 
     Frame encoded = request(501, "vision.detect_encoded",

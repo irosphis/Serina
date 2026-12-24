@@ -7,12 +7,12 @@ dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 file="$dir/$name"
 mkdir -p "$dir"
 if [[ -L $file || ( -e $file && $(head -n1 "$file") != '# Project Serina managed unit' ) ]]; then
-    printf '请先核对已有的 %s\n' "$file" >&2
+    printf 'Review the existing service file %s first.\n' "$file" >&2
     exit 1
 fi
 [[ -f .local/native/http/.verified && -x .local/native/http/AilaServer && -x .local/native/build/AilaWorker ]] ||
     [[ -x .local/http/AilaServer && -x .local/build/AilaWorker ]] || {
-    echo '请先运行 bash serina.sh api-build' >&2
+    echo 'Run bash serina.sh api-build first.' >&2
     exit 1
 }
 tmp=$(mktemp "$dir/.serina-api.XXXXXXXX")
@@ -47,7 +47,7 @@ if ! cmp -s "$tmp" "$file"; then
 fi
 if [[ $(loginctl show-user "$USER" -p Linger --value) != yes ]]; then
     loginctl --no-ask-password enable-linger "$USER" ||
-        echo '开机免登录启动尚未启用。当前服务将随用户会话启动。' >&2
+        echo 'User lingering is off. The service will start when you log in.' >&2
 fi
 systemctl --user enable --quiet "$name"
 if [[ $changed == yes ]] && systemctl --user is-active --quiet "$name"; then

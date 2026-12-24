@@ -86,7 +86,7 @@ void run_bf16_matmul_f32(Context& ctx, const bf16* a_ptr, const bf16* w_ptr,
 } // namespace
 
 // ============================================================
-// Linear 层实现 (Aurex GEMM / Native GEMV)
+// Linear layer using Aurex GEMM or native GEMV
 // ============================================================
 
 void Linear::init(Context& ctx, Tensor& weight, int in_features,

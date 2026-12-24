@@ -42,7 +42,7 @@ std::vector<int> chat(const Tokenizer& t, const std::string& message, bool think
 // An independent warmup is required because this decoder owns its own state.
 using Checkpoints = std::vector<ArcDecoder::Logits>;
 Checkpoints checkpoints(ArcDecoder& decoder, const Tokenizer& tokenizer, bool batched = false) {
-    const auto ids = chat(tokenizer, "请只回复数字 42。", false);
+    const auto ids = chat(tokenizer, "Reply with just the number 42.", false);
     decoder.Reset();
     Checkpoints result;
     size_t pos = 0;
@@ -96,7 +96,7 @@ void compare(const Checkpoints& expected, const Checkpoints& actual) {
 // Compare every vocabulary entry across the wide block, small tail and
 // unaligned continuation. Exercise the partial pool after each sampled row.
 void check_prompt_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
-    const auto pattern = chat(tokenizer, "记录编号 KJ-7826，保留前后文并回答编号。", false);
+    const auto pattern = chat(tokenizer, "Remember record KJ-7826 and return its identifier.", false);
     std::vector<int> ids;
     for (size_t i = 0; i < 598; ++i) ids.push_back(pattern[i % pattern.size()]);
     auto run = [&](bool grouped) {
@@ -129,7 +129,7 @@ void check_prompt_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
 void check_xmx_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
     std::string text;
     for (int i = 0; i < 512; ++i)
-        text += "第" + std::to_string(i) + "号记录，保留前后文并回答编号。\n";
+        text += "Record " + std::to_string(i) + " is part of the inventory. Remember its number.\n";
     const auto ids = chat(tokenizer, text, false);
     constexpr size_t prefix = 2048;
     if (ids.size() < prefix + 2048) throw std::runtime_error("Incomplete XMX test input");
@@ -156,8 +156,8 @@ void check_xmx_blocks(ArcDecoder& decoder, const Tokenizer& tokenizer) {
 }
 
 void check_prefix_reuse(ArcDecoder& decoder, const Tokenizer& tokenizer) {
-    auto first = chat(tokenizer, "请记住编号 KJ-7826。", true);
-    const auto suffix = tokenizer.encode("</think>已记住。<|im_end|>\n<|im_start|>user\n编号是什么？<|im_end|>\n");
+    auto first = chat(tokenizer, "Remember the code KJ-7826.", true);
+    const auto suffix = tokenizer.encode("</think>Understood.<|im_end|>\n<|im_start|>user\nWhat was the code?<|im_end|>\n");
     auto follow = first;
     follow.insert(follow.end(), suffix.begin(), suffix.end());
     auto edited = follow;
@@ -458,9 +458,9 @@ int main(int argc, char** argv) try {
             check_prefix_reuse(decoder, tokenizer);
             if (opts.xmx) check_xmx_blocks(decoder, tokenizer);
         }
-        const auto sum = generate(decoder,tokenizer,chat(tokenizer,"17 加 25 等于多少？只输出阿拉伯数字。",false),16);
-        const auto city = generate(decoder,tokenizer,chat(tokenizer,"法国的首都是哪里？只回答城市名。",false),16);
-        if (sum.find("42") == std::string::npos || city.find("巴黎") == std::string::npos)
+        const auto sum = generate(decoder,tokenizer,chat(tokenizer,"What is 17 plus 25? Reply with digits only.",false),16);
+        const auto city = generate(decoder,tokenizer,chat(tokenizer,"What is the capital of France? Reply with the city name only.",false),16);
+        if (sum.find("42") == std::string::npos || city.find("Paris") == std::string::npos)
             throw std::runtime_error("Generation sanity check failed");
         ctx.dump_kernel_diagnostics();
     } else if (opts.mtp) {

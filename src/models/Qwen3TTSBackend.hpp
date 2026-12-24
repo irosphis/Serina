@@ -30,7 +30,7 @@ public:
     ModelFamily family() const override { return ModelFamily::Qwen3TTS; }
     int get_current_context_len() const override { return current_talker_len_; }
 
-    // TTS 专有 C++ API：接收文本 tokens 和 预设/克隆的 speaker_embedding (可选)，直接自回归生成 discrete codes
+    // Generate discrete codes from text tokens and an optional preset or cloned speaker embedding.
     bool synthesize_codes(Context& ctx,
                           const std::vector<int>& text_tokens,
                           const std::vector<float>& speaker_embedding,  // Base: ECAPA-TDNN embedding (empty if not used)
@@ -114,14 +114,14 @@ private:
     void ensure_predictor_runtime_buffers(Context& ctx, int seq_len);
     void ensure_predictor_prefill_scores(Context& ctx, int seq_len);
 
-    // Qwen3-TTS 两个子模型的配置
+    // Qwen3-TTS submodel configurations
     Qwen3Config talker_cfg_{};
     Qwen3Config predictor_cfg_{};
     int max_seq_len_ = 0;
     int current_talker_len_ = 0;
 
     // ==========================================
-    // Talker 权重结构体
+    // Talker weights
     // ==========================================
     struct TalkerLayer {
         Linear qkv_proj, o_proj;
@@ -148,7 +148,7 @@ private:
     KVCache talker_kv_cache_;
 
     // ==========================================
-    // Code Predictor 权重结构体
+    // Code predictor weights
     // ==========================================
     struct PredictorLayer {
         Linear qkv_proj, o_proj;
@@ -159,25 +159,25 @@ private:
         Tensor* k_norm_weight = nullptr;
     };
 
-    // small_to_mtp_projection (只在 1.7B 中非 identity，用于将 2048 维 Talker 状态投射到 1024 维)
+    // Only the 1.7B model projects 2048 Talker channels to 1024 predictor channels.
     bool has_predictor_projection_ = false;
     Linear predictor_projection_linear_;
     Tensor* predictor_projection_bias_ = nullptr;
 
-    // 15 个 Embedding 权重 ( ModuleList 键：talker.code_predictor.model.codec_embedding.i.weight )
+    // 15 embeddings keyed by talker.code_predictor.model.codec_embedding.i.weight
     std::vector<Tensor*> predictor_embed_weights_; // 15 x [2048, H_talker]
 
     std::vector<PredictorLayer> predictor_layers_;
     std::vector<Tensor> predictor_fused_weights_;
     Tensor* predictor_final_norm_weight_ = nullptr;
 
-    // 15 个 Output Head ( ModuleList 键：talker.code_predictor.lm_head.i.weight )
+    // 15 output heads keyed by talker.code_predictor.lm_head.i.weight
     std::vector<Linear> predictor_lm_heads_; // 15 x Linear(1024, 2048)
 
     KVCache predictor_kv_cache_;
 
     // ==========================================
-    // 独立推理运行时缓存 (Talker & Predictor)
+    // Separate runtime caches for the Talker and predictor
     // ==========================================
     struct TalkerBuffers {
         Tensor hidden;
@@ -212,7 +212,7 @@ private:
         Tensor scores;       // [num_heads, 17, 17] for prefill
         Tensor decode_scores;// [num_heads, 17] for decode
         Tensor decode_attn_partials;
-        Tensor pred_input_proj; // [2, 1024] 投影后的输入
+        Tensor pred_input_proj; // Projected input [2, 1024]
     } p_buf_;
 
     int talker_runtime_seq_capacity_ = 0;

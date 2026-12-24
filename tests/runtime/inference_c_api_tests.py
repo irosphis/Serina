@@ -231,7 +231,7 @@ class Run:
             if allocation:
                 model.allocation_limits_enabled = 1
                 model.max_device_bytes, model.max_pinned_host_bytes, model.max_session_host_bytes = 111111, 222222, 333333
-            directory = "E:/ABI-中文路径/" + (fixture or ("fake-pipe-model" if backend in (1, 5) else "fake-pipe-hybrid-model"))
+            directory = "E:/ABI-\u4e2d\u6587\u8def\u5f84/" + (fixture or ("fake-pipe-model" if backend in (1, 5) else "fake-pipe-hybrid-model"))
             api.call("model_load", self.client, backend, directory.encode("utf-8"), c.byref(model), 0, c.byref(handle))
             self.model = self.own("model", handle.value)
         except BaseException:
@@ -711,7 +711,7 @@ class CApiTests(unittest.TestCase):
                 self.assertEqual(event.dropped_logs, 0)
                 captured.append((event.level, event.message.decode("utf-8")))
                 previous = event.event_ordinal
-            self.assertEqual(captured, [(0, "[FakeLog] debug"), (1, "[FakeLog] 信息 α"),
+            self.assertEqual(captured, [(0, "[FakeLog] debug"), (1, "[FakeLog] \u4fe1\u606f α"),
                                         (2, "[FakeLog] warning"), (3, "[FakeLog] error")])
             self.assertEqual(self.api.read_log(run.client, 0)[0], TIMEOUT)
             self.api.call("client_set_log_level", run.client, 2, 0)

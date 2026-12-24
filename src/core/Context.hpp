@@ -27,7 +27,7 @@
 #include "utils/EnvUtils.hpp"
 
 // ============================================================
-// SYCL + Aurex 运行时上下文
+// Runtime context for SYCL and Aurex
 // ============================================================
 namespace aurex {
 class Context;

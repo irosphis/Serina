@@ -28,17 +28,17 @@ if len(sys.argv) != 3:
 series = [(samples(sys.argv[1]), "#ba5b26"), (samples(sys.argv[2]), "#04776b")]
 end = (max(max(data) for data, _ in series) // 20 + 1) * 20
 print('''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 580" width="960" height="580">
-<title>Project Serina · A770 连续生成 18 段中文</title>
+<title>Project Serina · A770 · 18 consecutive responses</title>
 <rect width="960" height="580" rx="18" fill="#f8faf9"/>
-<g font-family="Noto Sans CJK SC,Microsoft YaHei,sans-serif" fill="#153737">
-<text x="38" y="49" font-size="25" font-weight="bold">A770 连续生成 18 段中文</text>
-<text x="39" y="78" font-size="15" fill="#456161">相同问题 · 每段 384 词元 · 从首次处理输入开始按秒取平均</text>
+<g font-family="Arial, sans-serif" fill="#153737">
+<text x="38" y="49" font-size="25" font-weight="bold">A770 · 18 consecutive responses</text>
+<text x="39" y="78" font-size="15" fill="#456161">Same prompts · 384 tokens each · One-second averages from first prefill</text>
 <path d="M641 46h28" stroke="#ba5b26" stroke-width="4"/>
-<text x="681" y="52" font-size="17">不限速</text>
+<text x="681" y="52" font-size="17">Uncapped</text>
 <path d="M778 46h28" stroke="#04776b" stroke-width="4"/>
-<text x="818" y="52" font-size="17">日常档</text>''')
-for top, key, title, ticks in ((136, 'gpu_c', 'GPU 温度  /  °C', (50, 60, 70, 80)),
-                                (365, 'watts', 'GPU 功耗  /  W', (40, 80, 120, 160, 200))):
+<text x="818" y="52" font-size="17">60 tokens/s</text>''')
+for top, key, title, ticks in ((136, 'gpu_c', 'GPU temperature / °C', (50, 60, 70, 80)),
+                                (365, 'watts', 'GPU power / W', (40, 80, 120, 160, 200))):
     def pos_y(v):
         return top + 154 * (ticks[-1] - v) / (ticks[-1] - ticks[0])
 
@@ -56,4 +56,4 @@ for top, key, title, ticks in ((136, 'gpu_c', 'GPU 温度  /  °C', (50, 60, 70,
             x = 82 + 832 * (t + 0.5) / end
             coords.append(f'{x:.1f},{pos_y(value):.1f}')
         print(f'<polyline fill="none" stroke="{color}" stroke-width="2.7" stroke-linejoin="round" points="{" ".join(coords)}"/>')
-print('<text x="498" y="566" text-anchor="middle" font-size="15" fill="#456161">经过时间（秒）</text></g></svg>')
+print('<text x="498" y="566" text-anchor="middle" font-size="15" fill="#456161">Elapsed time (s)</text></g></svg>')

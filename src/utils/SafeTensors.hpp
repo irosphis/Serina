@@ -10,7 +10,7 @@
 #include <sycl/sycl.hpp>
 
 // ============================================================
-// Tensor 元数据 (从 safetensors JSON header 解析)
+// Tensor metadata from the safetensors JSON header
 // ============================================================
 struct TensorShape {
     static constexpr int MAX_DIMS = 8;
@@ -159,7 +159,7 @@ struct Bnb4BitWeightRef {
 };
 
 // ============================================================
-// ModelWeights: 封装模型所有权重 (name -> Tensor GPU 映射)
+// Device tensors indexed by weight name
 // ============================================================
 class ModelWeights {
 public:
@@ -169,24 +169,21 @@ public:
     ModelWeights(const ModelWeights&) = delete;
     ModelWeights& operator=(const ModelWeights&) = delete;
 
-    // 按名称获取 tensor 引用，找不到时抛异常
+    // Return a reference or throw if the name is missing.
     Tensor& get(const std::string& name);
     const Tensor& get(const std::string& name) const;
 
-    // 检查是否存在
     bool has(const std::string& name) const;
 
-    // 存入 tensor
     void put(const std::string& name, Tensor tensor);
 
-    // 替换已有 tensor (用于预处理)
+    // Replace an existing tensor during preprocessing.
     void replace(const std::string& name, Tensor tensor);
 
-    // 删除已有 tensor，释放其设备内存
+    // Remove the tensor and release its device storage.
     void erase(const std::string& name);
     ModelWeightsEraseStats erase_with_prefix(const std::string& prefix);
 
-    // 获取所有名称
     std::vector<std::string> names() const;
 
     size_t size() const { return tensors_.size(); }
@@ -221,7 +218,7 @@ public:
 private:
     std::unordered_map<std::string, Tensor> tensors_;
 
-    // 保持 mmap 文件存活 (权重数据来自 mmap, GPU 拷贝后可释放)
+    // Keep mappings alive until the device copies finish.
     friend ModelWeights LoadSafetensors(const std::string& path, Context& ctx);
     std::vector<std::unique_ptr<MemoryMappedFile>> mmaps_;
     std::vector<std::string> shard_paths_;
@@ -233,15 +230,14 @@ private:
 };
 
 // ============================================================
-// 公共 API
+// Public API
 // ============================================================
 
-// 加载 safetensors 文件，所有权重上传到 GPU，返回 ModelWeights
+// Upload all tensors in a safetensors file and return their ModelWeights.
 ModelWeights LoadSafetensors(const std::string& path, Context& ctx);
 
-// 从模型目录自动加载权重:
-// 1) 优先 model.safetensors
-// 2) 否则使用 model.safetensors.index.json + 分片 safetensors
+// Load weights from a model directory.
+// Prefer model.safetensors, then use the index and its shards.
 ModelWeights LoadModelWeightsFromDir(const std::string& model_dir, Context& ctx);
 
 ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx = nullptr, bool include_visual = false);
@@ -257,7 +253,7 @@ bool LoadBnb4BitHostRef(const ModelWeights& weights,
                         std::string* error_message = nullptr,
                         int64_t in_features_hint = 0);
 
-// 从 bitsandbytes 4-bit checkpoint 条目组装运行时视图
+// Assemble a runtime view from bitsandbytes 4-bit checkpoint entries.
 bool LoadBnb4BitWeightRef(Context& ctx,
                           ModelWeights& weights,
                           const std::string& name,
@@ -265,7 +261,7 @@ bool LoadBnb4BitWeightRef(Context& ctx,
                           std::string* error_message = nullptr,
                           int64_t in_features_hint = 0);
 
-// 内部工具函数
+// Internal utilities
 std::vector<std::string> ParseHeader(const std::string& header,
                                      std::unordered_map<std::string, TensorMeta>& metadata);
 

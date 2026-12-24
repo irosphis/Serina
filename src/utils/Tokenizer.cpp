@@ -349,7 +349,7 @@ bool Tokenizer::load(const std::string& model_dir) {
             simdjson::dom::parser tc_parser;
             simdjson::dom::element tc_root = tc_parser.parse(tc_str);
 
-            // 1. 读取 chat_template（若 tokenizer_config.json 未内嵌，尝试加载同目录 chat_template.jinja）
+            // Fall back to chat_template.jinja if tokenizer_config.json has no inline template.
             simdjson::dom::element chat_template_val;
             if (tc_root.at_key("chat_template").get(chat_template_val) == simdjson::SUCCESS) {
                 std::string_view chat_template_sv;
@@ -375,7 +375,7 @@ bool Tokenizer::load(const std::string& model_dir) {
                 }
             }
 
-            // 2. 读取 bos_token
+            // Read bos_token.
             simdjson::dom::element bos_token_val;
             if (tc_root.at_key("bos_token").get(bos_token_val) == simdjson::SUCCESS) {
                 std::string_view bos_sv;
@@ -392,7 +392,7 @@ bool Tokenizer::load(const std::string& model_dir) {
                 }
             }
 
-            // 3. 读取 eos_token
+            // Read eos_token.
             simdjson::dom::element eos_token_val;
             if (tc_root.at_key("eos_token").get(eos_token_val) == simdjson::SUCCESS) {
                 std::string_view eos_sv;
@@ -409,7 +409,7 @@ bool Tokenizer::load(const std::string& model_dir) {
                 }
             }
 
-            // 4. 读取 added_tokens_decoder
+            // Read added_tokens_decoder.
             simdjson::dom::element decoder_val;
             if (tc_root.at_key("added_tokens_decoder").get(decoder_val) != simdjson::SUCCESS) {
                 return;

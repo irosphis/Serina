@@ -1287,7 +1287,7 @@ Json::Value HistoryCall(const std::string& id, const std::string& name = "weathe
     call["id"] = id;
     call["type"] = "function";
     call["function"]["name"] = name;
-    call["function"]["arguments"] = R"({"city":"北京"})";
+    call["function"]["arguments"] = "{\"city\":\"\u5317\u4eac\"}";
     return call;
 }
 
@@ -1304,7 +1304,7 @@ Json::Value ToolHistory() {
     response["content"] = "Result for old_tool";
     response["tool_call_id"] = "call_b";
     body["messages"].append(response);
-    response["content"] = "晴天";
+    response["content"] = "\u6674\u5929";
     response["name"] = "weather";
     response["tool_call_id"] = "call_a";
     body["messages"].append(response);
@@ -1354,7 +1354,7 @@ void InvalidToolDefinitions(const Fixture& fixture) {
     body["tools"] = Json::arrayValue;
     for (size_t index = 0; index < 513; ++index) body["tools"].append(Tool("t" + std::to_string(index)));
     ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools");
-    for (const auto& name : std::vector<std::string>{"", "with space", "工具", "bad\nname", std::string(129, 'a')}) {
+    for (const auto& name : std::vector<std::string>{"", "with space", "\u5de5\u5177", "bad\nname", std::string(129, 'a')}) {
         body = ToolRequest(); body["tools"][0]["function"]["name"] = name;
         ExpectError([&] { fixture.Prepare(body); }, 400, "invalid_parameter", "tools[0].function.name");
     }
@@ -1481,7 +1481,7 @@ void ToolTemplates(const Fixture& fixture) {
     const auto prompt = fixture.fallback.decode(std::vector<int>(dense.promptIds.begin(), dense.promptIds.end()));
     Expect(prompt.find("<tools>") != std::string::npos && prompt.find("You must call at least one tool") != std::string::npos &&
         prompt.find("call_a") != std::string::npos && prompt.find("call_b") != std::string::npos &&
-        prompt.find("old_tool") != std::string::npos && prompt.find("晴天") != std::string::npos &&
+        prompt.find("old_tool") != std::string::npos && prompt.find("\u6674\u5929") != std::string::npos &&
         prompt.find("\"city\"") != std::string::npos, "Fallback lost tool definitions, history, or choice");
     body = ToolRequest(); body["tool_choice"] = Parse(R"({"type":"function","function":{"name":"calc"}})");
     const auto named = PrepareChat(Serialize(body), fixture.fallback, fixture.settings);
@@ -1497,17 +1497,17 @@ void ToolTemplates(const Fixture& fixture) {
     const auto hybrid = PrepareChat(Serialize(body), fixture.hybrid, settings);
     const auto hybridPrompt = fixture.hybrid.decode(std::vector<int>(hybrid.promptIds.begin(), hybrid.promptIds.end()));
     Expect(hybridPrompt.find("<tools>") != std::string::npos && hybridPrompt.find("<function=weather>") != std::string::npos &&
-        hybridPrompt.find("晴天") != std::string::npos && hybridPrompt.find("MUST call at least one") != std::string::npos,
+        hybridPrompt.find("\u6674\u5929") != std::string::npos && hybridPrompt.find("MUST call at least one") != std::string::npos,
         "Hybrid fixed template lost tool definitions/history/choice");
 }
 
 void ToolOutputFormatsAndFragmentation() {
     const std::vector<std::pair<std::string, std::string>> blocks = {
-        {R"(<tool_call>{"name":"weather","arguments":{"city":"北京","flags":[true,null,2]}}</tool_call>)", R"({"city":"北京","flags":[true,null,2]})"},
-        {R"(<tool_call>{"name":"weather","arguments":"{\"city\":\"北京\"}"}</tool_call>)", R"({"city":"北京"})"},
-        {"<tool_call>\n<function=weather>\n<parameter=city>北京</parameter>\n</function>\n</tool_call>", R"({"city":"北京"})"},
-        {R"(<tool_call><weather city="北京" /></tool_call>)", R"({"city":"北京"})"},
-        {R"(<tool_call><weather city="北京"></weather></tool_call>)", R"({"city":"北京"})"},
+        {"<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"\u5317\u4eac\",\"flags\":[true,null,2]}}</tool_call>", "{\"city\":\"\u5317\u4eac\",\"flags\":[true,null,2]}"},
+        {"<tool_call>{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"\u5317\u4eac\\\"}\"}</tool_call>", "{\"city\":\"\u5317\u4eac\"}"},
+        {"<tool_call>\n<function=weather>\n<parameter=city>\u5317\u4eac</parameter>\n</function>\n</tool_call>", "{\"city\":\"\u5317\u4eac\"}"},
+        {"<tool_call><weather city=\"\u5317\u4eac\" /></tool_call>", "{\"city\":\"\u5317\u4eac\"}"},
+        {"<tool_call><weather city=\"\u5317\u4eac\"></weather></tool_call>", "{\"city\":\"\u5317\u4eac\"}"},
     };
     for (const auto& [block, expected] : blocks) {
         const auto plain = RunOutput(ToolOutputRequest(false), block, block.size());
@@ -1618,7 +1618,7 @@ void ToolRecovery() {
 }
 
 void ToolOutputPolicyAndErrors() {
-    const std::string call = R"(<tool_call>{"name":"weather","arguments":{"city":"北京"}}</tool_call>)";
+    const std::string call = "<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"\u5317\u4eac\"}}</tool_call>";
     auto prepared = ToolOutputRequest(); prepared.chatRequest.tool_choice = aila::chat::ToolChoice::Required;
     ExpectToolFailure(prepared, "No tool.", "tool_choice_violation");
     ExpectToolFailure(prepared, "", "tool_choice_violation", wire::EndReason::Length);
@@ -1773,7 +1773,7 @@ void HybridToolMarkerTokens(const Fixture& fixture) {
         fixture.hybrid.special_token_id("</tool_call>") == 248059, "Hybrid tool fixture lost real added-token IDs");
     Expect(fixture.hybrid.decode(248058) == "<tool_call>" && fixture.hybrid.decode(248059) == "</tool_call>",
         "Non-special added tool markers should decode directly");
-    const auto inner = fixture.hybrid.encode(R"({"name":"weather","arguments":{"city":"北京"}})");
+    const auto inner = fixture.hybrid.encode("{\"name\":\"weather\",\"arguments\":{\"city\":\"\u5317\u4eac\"}}");
     for (const bool atomicOpen : {false, true}) for (const bool atomicClose : {false, true}) {
         std::vector<int> tokens;
         if (atomicOpen) tokens.push_back(248058);
@@ -1787,7 +1787,7 @@ void HybridToolMarkerTokens(const Fixture& fixture) {
         const auto completion = output.Finish(Summary(prepared)); Append(frames, completion.sseFrames);
         const auto view = Inspect(frames, true, true);
         Expect(!completion.failed && view.toolCalls.size() == 1 && view.finishReason == "tool_calls" &&
-            Parse(view.toolCalls[0]["function"]["arguments"].asString()) == Parse(R"({"city":"北京"})"),
+            Parse(view.toolCalls[0]["function"]["arguments"].asString()) == Parse("{\"city\":\"\u5317\u4eac\"}"),
             "Atomic or mixed-BPE tool markers were lost or duplicated in the HTTP decode path");
     }
     prepared.chatRequest.tool_choice = aila::chat::ToolChoice::None;
@@ -1843,7 +1843,7 @@ void ToolArgumentPrecision() {
 
 void ToolOutputFrameAndByteBounds() {
     std::string payload;
-    for (size_t index = 0; index < 2200; ++index) payload += "北京🙂\x01";
+    for (size_t index = 0; index < 2200; ++index) payload += "\u5317\u4eac🙂\x01";
     Json::Value raw(Json::objectValue);
     raw["name"] = "weather"; raw["arguments"]["city"] = payload;
     const auto text = "<tool_call>" + Serialize(raw) + "</tool_call>";
@@ -2413,7 +2413,7 @@ void Batch1P0StreamingAndXmlToolFixes() {
     {
         auto prepared = OutputRequest(true, false, false); // extractTools == false
         std::string payload;
-        for (size_t i = 0; i < 4000; ++i) payload += "代码🙂"; // 10 bytes * 4000 = 40,000 bytes
+        for (size_t i = 0; i < 4000; ++i) payload += "\u4ee3\u7801🙂"; // 10 bytes * 4000 = 40,000 bytes
         const std::string unextracted = "<tool_call>" + payload + "</tool_call>";
         ChatOutput output(Identity(), prepared, 256 * 1024);
         auto frames = output.Begin();
@@ -2815,7 +2815,7 @@ void Batch3IncrementalXmlToolStreaming() {
             "</parameter>\n",
             "<parameter=content>\n",
             "    def greet():\n",
-            "        # 代码🙂 \"quoted\" \\\\ </para",
+            "        # \u4ee3\u7801🙂 \"quoted\" \\\\ </para",
             "graph>\n",
             "        return 42\r",
             "\n\n",
@@ -2878,7 +2878,7 @@ void Batch3IncrementalXmlToolStreaming() {
         const auto streamedArgs = Parse(view.toolCalls[0]["function"]["arguments"].asString());
         Expect(streamedArgs == baselineArgs, "Incremental XML arguments differ from non-stream baseline");
         Expect(streamedArgs["content"].asString() ==
-                   "    def greet():\n        # 代码🙂 \"quoted\" \\\\ </paragraph>\n        return 42\r\n",
+                   "    def greet():\n        # \u4ee3\u7801🙂 \"quoted\" \\\\ </paragraph>\n        return 42\r\n",
                "Incremental XML string content (newlines/UTF-8/escapes) mismatch");
         Expect(streamedArgs["line"].asInt() == 120 && streamedArgs["overwrite"].asBool() &&
                    streamedArgs["meta"]["k"].asInt() == 1,
@@ -2889,7 +2889,7 @@ void Batch3IncrementalXmlToolStreaming() {
     {
         std::string largeCode;
         for (int i = 0; i < 600; ++i) {
-            largeCode += "    val_" + std::to_string(i) + " = \"代码🙂\\\\" + std::to_string(i) + "\"\n";
+            largeCode += "    val_" + std::to_string(i) + " = \"\u4ee3\u7801🙂\\\\" + std::to_string(i) + "\"\n";
         }
         const std::string xml =
             "<tool_call>\n<function=write_file>\n<parameter=path>\nbig.py\n</parameter>\n"

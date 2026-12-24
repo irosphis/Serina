@@ -6,7 +6,8 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import web
 
-COMMAND = re.compile(r"^(?:/search(?:\s+|$)|联网搜索(?:\s*[:：]\s*|\s+|$))", re.I)
+# Keep the original localized search prefix working for existing mobile clients.
+COMMAND = re.compile(r"^(?:/search(?:\s+|$)|\u8054\u7f51\u641c\u7d22(?:\s*[:\uff1a]\s*|\s+|$))", re.I)
 SIZES = {"low": 2, "medium": 3, "high": 5}
 SLOTS = asyncio.Semaphore(2)
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -127,7 +128,7 @@ async def prepare(params):
         dict(role="system", content=instruction),
         dict(role="user", content=f"Search excerpts:\n{snippets}\n\nQuestion:\n{question}"),
     ]
-    params["_sources"] = "\n\n来源 " + " ".join(
+    params["_sources"] = "\n\nSources " + " ".join(
         f"[{i}]({url})" for i, (_, _, url) in enumerate(pages, 1)
     )
 

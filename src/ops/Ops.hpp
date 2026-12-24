@@ -83,19 +83,19 @@ inline float int8_kv_to_float(int8_t code, float scale) {
 enum KvCacheFormat : int { kKvFmtBf16 = 0, kKvFmtFp8 = 1, kKvFmtInt8 = 2 };
 
 // ============================================================
-// Linear 层 (Aurex / SYCL GEMM & GEMV 封装)
+// Linear layer backed by Aurex and SYCL GEMM and GEMV
 // ============================================================
 class Linear {
 public:
     Linear() = default;
 
-    // weight: [out_features, in_features] (如果 preprocessed=false)
-    // weight: [in_features, out_features]  (如果 preprocessed=true)
+    // Original weights have shape [out_features, in_features].
+    // Preprocessed weights have shape [in_features, out_features].
     void init(Context& ctx, Tensor& weight, int in_features, int out_features,
               bool preprocessed = false, bool prepare_gemv = true);
 
     // forward: output = input @ weight^T
-    // 如果权重已预转置，则计算 input @ weight_ptr
+    // For pretransposed weights, compute input @ weight_ptr.
     void forward(Context& ctx, Tensor& input, Tensor& output, int seq_len);
     // Independent decode rows (1..4): preserves single-row GEMV arithmetic
     // while reading weights once across all rows when BF16 GEMV is available.
@@ -120,7 +120,7 @@ private:
     Tensor* weight_ = nullptr;
     int in_features_ = 0;
     int out_features_ = 0;
-    bool preprocessed_ = false; // 默认 false (原始 [out, in] 布局)
+    bool preprocessed_ = false; // Original [out, in] layout.
     bool enable_bf16_gemv_ = true;
 
     // Pre-transposed [M, K] weight copy for native GEMV kernel (contiguous access)
@@ -128,7 +128,7 @@ private:
 };
 
 // ============================================================
-// SYCL Kernel 算子
+// SYCL kernels
 // ============================================================
 namespace ops {
 
@@ -179,7 +179,7 @@ namespace ops {
     void sigmoid_mul(Context& ctx, Tensor& input, Tensor& gate,
                      Tensor& output, int n);
 
-    // RoPE: 对 Q 和 K 施加旋转位置编码 (in-place)
+    // Apply rotary position embeddings to Q and K in place.
     // q: [seq_len, num_heads_q * head_dim]
     // k: [seq_len, num_kv_heads * head_dim]
     void apply_rope(Context& ctx, Tensor& q, Tensor& k,
@@ -204,9 +204,9 @@ namespace ops {
                             int mrope_section_w = 0,
                             bool proportional = false);
 
-    // 将新 K/V 写到 cache 的指定位置
+    // Write new K/V rows at the specified cache position.
     // new_kv: [seq_len, num_kv_heads * head_dim]
-    // cache: [num_kv_heads, max_seq_len, head_dim] (预分配)
+    // Preallocated cache shape [num_kv_heads, max_seq_len, head_dim].
     // scale: [num_kv_heads, max_seq_len] f32, required only when the cache
     // dtype is s8 (INT8 KV, opt-in).
     void copy_to_cache(Context& ctx, Tensor& new_kv, Tensor& cache,
@@ -337,7 +337,7 @@ namespace ops {
         int mrope_section_w = 0, Tensor* k_scale = nullptr,
         Tensor* v_scale = nullptr, int layer = 0);
 
-    // GQA Attention (decode 模式, seq_len=1)
+    // Grouped-query attention for single-token decoding.
     // q:       [1, num_heads * head_dim]
     // k_cache: [num_kv_heads, cached_len, head_dim]
     // v_cache: [num_kv_heads, cached_len, head_dim]
@@ -430,10 +430,10 @@ namespace ops {
 
     // Prefill Attention (seq_len > 1, initial prefill with start_pos=0)
     // q: [seq_len, num_heads * head_dim]
-    // k: [seq_len, num_kv_heads * head_dim]  (本次 K, 已 RoPE)
-    // v: [seq_len, num_kv_heads * head_dim]  (本次 V)
+    // Current K after RoPE, shaped [seq_len, num_kv_heads * head_dim].
+    // Current V, shaped [seq_len, num_kv_heads * head_dim].
     // output: [seq_len, num_heads * head_dim]
-    // 内含 causal masking + softmax
+    // Includes causal masking and softmax.
     void attention_prefill(Context& ctx,
                            Tensor& q, Tensor& k, Tensor& v,
                            Tensor& output, Tensor& scores_buf,
@@ -578,10 +578,10 @@ namespace ops {
     // Bias add: input[row, col] += bias[col] (in-place)
     void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int cols);
 
-    // 残差连接: a += b (in-place)
+    // Add the residual in place (a += b).
     void residual_add(Context& ctx, Tensor& a, Tensor& b, int n);
 
-    // 复制 tensor: dst = src
+    // Copy src to dst.
     void copy_tensor(Context& ctx, Tensor& src, Tensor& dst, int n);
 
     // Split fused projection output:
@@ -615,10 +615,10 @@ namespace ops {
                     Tensor& k, Tensor& v, int seq_len,
                     int num_heads, int num_kv_heads, int head_dim);
 
-    // Argmax: 返回 logits 中最大值索引 (旧版，带内部分配)
+    // Legacy argmax with an internal device allocation.
     int argmax(Context& ctx, Tensor& logits, int vocab_size);
 
-    // Argmax: 将结果写入预先分配好的 d_result 显存指针，避免内部的 allocation 和 sync
+    // Write the index to preallocated d_result without allocating or synchronizing.
     void argmax(Context& ctx, Tensor& logits, int vocab_size, int* d_result);
 
     // Batched argmax for 1..N dense logits rows [rows, vocab_size] -> d_results[rows].

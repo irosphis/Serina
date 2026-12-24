@@ -254,7 +254,7 @@ class LegacyTests(unittest.TestCase):
     def test_01_layout_history_and_reset(self):
         self.assertEqual((c.sizeof(Config), c.sizeof(ConfigV2), c.sizeof(ChatEvent)), (40, 96, 64))
         engine, config = self.engine(), self.api.config(12)
-        history = [("system", "You are a helpful assistant."), ("user", "first-中文")]
+        history = [("system", "You are a helpful assistant."), ("user", "first-\u4e2d\u6587")]
         first = self.api.text("generate", engine, history[-1][1], config)
         self.assertEqual(first, oracle(render(history), 12))
         self.assertEqual(self.api.engine_context_length(engine), len(encode(render(history))) + 12)
@@ -264,7 +264,7 @@ class LegacyTests(unittest.TestCase):
         self.assertEqual(self.api.engine_context_length(engine), len(encode(render(history))) + 12)
         self.api.engine_reset_context(engine)
         self.assertEqual(self.api.engine_context_length(engine), 0)
-        self.assertEqual(self.api.text("generate", engine, "first-中文", config), first)
+        self.assertEqual(self.api.text("generate", engine, "first-\u4e2d\u6587", config), first)
 
     def test_02_json_and_structured_events(self):
         engine, config = self.engine(), self.api.config(16, v2=True)
@@ -491,7 +491,7 @@ class LegacyTests(unittest.TestCase):
                 self.api.text("generate_messages", engines[2], request(template="log-two"), self.api.config(4))
                 until(lambda: count("[FakeLog] error") >= 2, "Logs did not transfer to a live Engine source")
                 self.assertEqual(count("[FakeLog] debug"), 0)
-                self.assertEqual(count("[FakeLog] 信息 α"), 0)
+                self.assertEqual(count("[FakeLog] \u4fe1\u606f α"), 0)
                 self.api.set_log_level(0)
                 self.api.text("generate_messages", engines[3], request(template="log-three"), self.api.config(4))
                 until(lambda: count("[FakeLog] error") >= 3, "Re-enabled logs did not arrive")
@@ -500,7 +500,7 @@ class LegacyTests(unittest.TestCase):
                     self.assertEqual(sum(item[1] == "[FakeLog] warning" for item in collected), 3)
                     self.assertEqual(sum(item[1] == "[FakeLog] error" for item in collected), 3)
                     self.assertEqual(sum(item[1] == "[FakeLog] debug" for item in collected), 1)
-                    self.assertEqual(sum(item[1] == "[FakeLog] 信息 α" for item in collected), 1)
+                    self.assertEqual(sum(item[1] == "[FakeLog] \u4fe1\u606f α" for item in collected), 1)
                     self.assertTrue(all(item[2] != threading.get_ident() for item in collected))
         finally:
             self.api.set_log_callback(None, None)

@@ -41,15 +41,15 @@
       "input": "tmp/crane_count.json",
       "maxTokens": 24,
       "mode": "greedy",
-      "expectRegex": "^\\s*(2|二|两)"
+      "expectRegex": "^\\s*(2|\u4e8c|\u4e24)"
     },
     {
       "name": "qwen3_asr_zh_nf4",
       "kind": "asr",
       "model": "models/Qwen3-ASR-0.6B-BNB-NF4",
-      "audio": "这是一个测试.wav",
+      "audio": "\u8fd9\u662f\u4e00\u4e2a\u6d4b\u8bd5.wav",
       "forcedLanguage": "Chinese",
-      "expectedText": "这是一个错事"
+      "expectedText": "\u8fd9\u662f\u4e00\u4e2a\u9519\u4e8b"
     },
     {
       "name": "qwen3_asr_en_nf4",
@@ -63,8 +63,8 @@
       "name": "qwen3_aligner_zh_nf4",
       "kind": "align",
       "model": "models/Qwen3-ForcedAligner-0.6B-BNB-NF4",
-      "audio": "这是一个测试.wav",
-      "text": "这是一个测试",
+      "audio": "\u8fd9\u662f\u4e00\u4e2a\u6d4b\u8bd5.wav",
+      "text": "\u8fd9\u662f\u4e00\u4e2a\u6d4b\u8bd5",
       "language": "Chinese",
       "timestampFrameMs": 80,
       "timestampToleranceMs": 80
@@ -73,7 +73,7 @@
       "name": "qwen3_tts_06_base",
       "kind": "tts",
       "model": "models/Qwen3-TTS-12Hz-0.6B-Base",
-      "text": "今天天气真好。",
+      "text": "\u4eca\u5929\u5929\u6c14\u771f\u597d\u3002",
       "referenceAudio": "ref.wav",
       "language": "chinese",
       "maxTokens": 256

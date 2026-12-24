@@ -66,14 +66,14 @@ def progress():
 
 def status():
     done, total, count = progress()
-    print(f"GSQ 文件 {done / 1e9:.2f}/{total / 1e9:.2f} GB ({done / total:.1%})，已就位 {count}/2")
-    print("已选择", selected(), "| 服务", systemctl("is-active", check=False).stdout.strip())
+    print(f"GSQ files {done / 1e9:.2f}/{total / 1e9:.2f} GB ({done / total:.1%}), ready {count}/2")
+    print("Selected", selected(), "| service", systemctl("is-active", check=False).stdout.strip())
     if active():
         details = request("/v1/models")
         model = next(m for m in details["data"] if m["id"] == "serina")
-        print("在线模型", model.get("backend", "nf4"), "| 上下文", model.get("context_length"))
+        print("Active backend", model.get("backend", "nf4"), "| context", model.get("context_length"))
         if model.get("backend") == "gsq-fast":
-            print("长提示 XMX 混合精度", "已启用" if model.get("xmx_prefill") else "已关闭")
+            print("Mixed-precision XMX prefill", "enabled" if model.get("xmx_prefill") else "disabled")
 
 
 def request(path, body=None, auth=True):
@@ -106,11 +106,11 @@ def idle():
 
 
 def wait_idle():
-    print("等待 API 连续空闲 15 秒", flush=True)
+    print("Waiting for 15 consecutive idle seconds.", flush=True)
     n = 0
     while n < 15:
         if not active():
-            raise RuntimeError("Serina 服务未处于运行状态，保持原设置")
+            raise RuntimeError("Serina is stopped. Settings unchanged.")
         time.sleep(1)
         n = n + 1 if idle() else 0
 
@@ -138,13 +138,13 @@ def health(target, smoke=False):
                 "temperature": 0,
                 "max_tokens": 32,
                 "reasoning_effort": "off",
-                "messages": [{"role": "user", "content": "17 加 25 等于多少？只输出阿拉伯数字。"}],
+                "messages": [{"role": "user", "content": "What is 17 plus 25? Reply with digits only."}],
             },
         )
         text = response["choices"][0]["message"]["content"]
         if not isinstance(text, str) or "42" not in text:
             raise RuntimeError("Short answer check failed")
-        print("短回答通过", flush=True)
+        print("Short response verified.", flush=True)
 
 
 def switch(target):
@@ -159,7 +159,7 @@ def locked_switch(target):
         raise RuntimeError("Unknown original backend")
     if target in ("xmx-on", "xmx-off"):
         if original != "gsq-fast":
-            raise RuntimeError("XMX 仅用于 gsq-fast，请先运行 bash serina.sh fast-enable")
+            raise RuntimeError("XMX requires gsq-fast. Run bash serina.sh fast-enable first.")
         flag = CONFIG / "gsq-xmx"
         if flag.is_file() == (target == "xmx-on"):
             status()
@@ -178,7 +178,7 @@ def locked_switch(target):
         return
     if target in GSQ:
         if progress()[2] != 2:
-            raise RuntimeError("GSQ 下载和校验尚未完成，保留原服务")
+            raise RuntimeError("GSQ download or verification incomplete. Keeping the current service.")
         subprocess.run(
             [ROOT / ".local/gsq-python/bin/python3", "-I", "tools/gsq-api.py",
              "--check-arc" if target in ARC else "--check"],
@@ -203,7 +203,7 @@ def restart_checked(original, target, apply, restore):
         systemctl("restart")
         health(target, smoke=True)
     except BaseException:
-        print(f"切换未通过，恢复 {original}", flush=True)
+        print(f"Switch failed. Restoring {original}.", flush=True)
         restore()
         systemctl("restart")
         health(original)

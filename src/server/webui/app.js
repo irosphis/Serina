@@ -279,7 +279,8 @@
   }
 
   function isDefaultTitle(title) {
-    return !title || title === 'New Chat' || title === '新对话';
+    // Recognize the legacy localized placeholder in existing browser storage.
+    return !title || title === 'New Chat' || title === '\u65b0\u5bf9\u8bdd';
   }
 
   function createSession(activate = true) {
@@ -421,7 +422,7 @@
     if (!supported) return;
     const levels = state.server.reasoningEffortLevels;
     const defLvl = state.server.defaultReasoningEffort || levels[levels.length - 1] || 'high';
-    const optKey = levels.join(',') + '|' + defLvl + '|' + ((window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en');
+    const optKey = levels.join(',') + '|' + defLvl;
     if (sel._optKey !== optKey) {
       sel._optKey = optKey;
       sel.innerHTML = '';
@@ -701,7 +702,6 @@
       box.remove();
     }
 
-    const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
     const mdApi = window.AilaMarkdown;
     if (isLive && content && mdApi && typeof mdApi.splitStableBoundary === 'function' && typeof mdApi.renderBlocksHtml === 'function') {
       const norm = content.includes('\r') ? content.replace(/\r\n?/g, '\n') : content;
@@ -710,7 +710,6 @@
       const headSample = norm.slice(0, Math.min(64, prevLen));
       const canReuse = (
         contentEl._liveMdBody &&
-        contentEl._liveLang === lang &&
         contentEl._liveMsgId === msg.id &&
         norm.length >= prevLen &&
         headSample === (contentEl._liveCommittedHead || '')
@@ -723,7 +722,6 @@
         contentEl._liveCommittedLen = 0;
         contentEl._liveCommittedHead = '';
         contentEl._liveTailKey = '';
-        contentEl._liveLang = lang;
         contentEl._liveMsgId = msg.id;
       }
       const tailEl = contentEl._liveTailEl;
@@ -746,7 +744,7 @@
       contentEl._liveTailEl = null;
       contentEl._liveCommittedLen = 0;
       contentEl._liveTailKey = '';
-      const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? ('gen:' + lang) : 'empty');
+      const contentKey = content ? ('md:' + content) : (isLive && !reasoning && !showWaitPhase ? 'gen' : 'empty');
       if (contentEl._contentKey !== contentKey) {
         contentEl._contentKey = contentKey;
         if (content) {
@@ -765,7 +763,7 @@
     const errEl = bubble.querySelector(':scope > .msg-error');
     if (msg.error || msg.errorInfo) {
       errEl.classList.remove('hidden');
-      const errKey = lang + ':' + JSON.stringify(msg.errorInfo || msg.error);
+      const errKey = JSON.stringify(msg.errorInfo || msg.error);
       if (errEl._errKey !== errKey) {
         errEl._errKey = errKey;
         if (window.AilaExtras && typeof window.AilaExtras.renderFriendlyErrorHtml === 'function') {
@@ -3038,9 +3036,7 @@
     const host = state.server.host || '127.0.0.1';
     const port = state.server.port || 8080;
     const addr = host + ':' + port;
-    const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
     const key = JSON.stringify([
-      lang,
       state.apiTab,
       baseUrl,
       addr,
@@ -3307,27 +3303,6 @@
     return false;
   }
 
-  function switchLanguage(nextLang) {
-    window.AilaI18n.setLang(nextLang);
-    updateHealthPillDisplay();
-    syncDflash2TemperatureHint();
-    updateModelUi();
-    renderAll();
-    if (!$('health-modal').classList.contains('hidden') && state.lastHealth) {
-      renderHealthModal(state.lastHealth);
-    }
-    if (!$('config-modal').classList.contains('hidden') && state.configData) {
-      renderConfigModal();
-    }
-    if (!$('api-modal').classList.contains('hidden')) {
-      renderApiModal();
-    }
-    if (window.AilaExtras) window.AilaExtras.onLangChange();
-    if (window.AilaMonitor && typeof window.AilaMonitor.onLangChange === 'function') {
-      window.AilaMonitor.onLangChange();
-    }
-  }
-
   function bindEvents() {
     const updateBackdrop = () => {
       const mobile = window.innerWidth <= 960;
@@ -3389,11 +3364,6 @@
     $('theme-btn').addEventListener('click', () => {
       const cur = document.documentElement.getAttribute('data-theme');
       applyTheme(cur === 'dark' ? 'light' : 'dark');
-    });
-
-    $('lang-btn').addEventListener('click', () => {
-      const next = window.AilaI18n.getLang() === 'zh' ? 'en' : 'zh';
-      switchLanguage(next);
     });
 
     $('view-mode-btn').addEventListener('click', () => {

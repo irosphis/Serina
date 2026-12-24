@@ -40,7 +40,7 @@ for path in ("/v1/models", "/v1/chat/completions"):
 expect(request("/health", token=""), 401).close()
 for path in ("/", "/api/config", "/api/logs", "/api/restart"):
     expect(request(path), 404).close()
-print("密钥检查与管理界面检查通过", flush=True)
+print("Authentication and admin endpoint checks passed.", flush=True)
 
 for _ in range(90):
     response = request("/v1/models")
@@ -52,37 +52,37 @@ models = json.load(expect(response, 200))["data"]
 model = next(item for item in models if item["id"] == "serina")
 context = model["context_length"]
 assert context in (32768, 65536, 131072, 262144, 524288) and model["max_completion_tokens"] == context - 1, model
-print(f"模型 serina，{context//1024}K 上下文，输出按剩余上下文分配", flush=True)
+print(f"Model serina has a {context//1024}K context window. Output uses the remaining space.", flush=True)
 
 def chat(messages, **options):
     return expect(request("/v1/chat/completions", dict(model="serina", messages=messages, temperature=0, **options)), 200)
 
-turns = [{"role": "user", "content": "展会原在南厅，改到了北厅。只回复新地点，不加标点。"}]
+turns = [{"role": "user", "content": "The exhibition moved from South Hall to North Hall. Reply only with the new location, without punctuation."}]
 first_turn = json.load(chat(turns, stream=False))
 reply = first_turn["choices"][0]["message"]
-assert reply["content"].strip(" 。\n") == "北厅", reply
-turns.extend([{"role": "assistant", "content": reply["content"]}, {"role": "user", "content": "原定在哪？只回复地点。"}])
+assert reply["content"].strip(" .\n") == "North Hall", reply
+turns.extend([{"role": "assistant", "content": reply["content"]}, {"role": "user", "content": "Where was it originally scheduled? Reply with the location only."}])
 follow_up = json.load(chat(turns, max_completion_tokens=context))
 reply = follow_up["choices"][0]["message"]
-assert reply["content"].strip(" 。\n") == "南厅", reply
+assert reply["content"].strip(" .\n") == "South Hall", reply
 if model.get("backend") in ("gsq-fast", "qwen4exp_nf4"):
     usage = follow_up["usage"]
     cached = usage["prompt_tokens_details"]["cached_tokens"]
     assert first_turn["usage"]["prompt_tokens"] - 4 <= cached < usage["prompt_tokens"], usage
-    print(f"追问复用 {cached}/{usage['prompt_tokens']} 个输入词元", flush=True)
+    print(f"Follow-up reused {cached}/{usage['prompt_tokens']} prompt tokens.", flush=True)
     isolated = json.load(chat(turns, max_tokens=12, user="api-test-independent"))
     assert not isolated["usage"].get("prompt_tokens_details", {}).get("cached_tokens"), isolated["usage"]
-print("未指定输出上限与按整窗请求的多轮追问通过", flush=True)
+print("Multi-turn checks passed with omitted and full-window output limits.", flush=True)
 
 
 def check_tools():
     # Exercise the real tokenizer and worker pipe without contacting an outside service.
-    fn = dict(name="lookup_code", description="查询指定商品编号对应的库存代码。",
-              parameters=dict(type="object", properties={"id": dict(type="string", description="商品编号")},
+    fn = dict(name="lookup_code", description="Look up the stock code for a product ID.",
+              parameters=dict(type="object", properties={"id": dict(type="string", description="Product ID")},
                               required=["id"], additionalProperties=False))
     tools = [dict(type="function", function=fn)]
-    messages = [dict(role="user", content="请调用 lookup_code 函数查询商品 KJ-7826 的库存代码，"
-                                         "禁止猜测。得到查询结果后，仅回答库存代码。")]
+    messages = [dict(role="user", content="Call lookup_code for product KJ-7826. "
+                                         "Do not guess. After the lookup, reply with the stock code only.")]
     first = json.load(chat(messages, tools=tools, tool_choice="auto", parallel_tool_calls=False,
                            max_tokens=128))["choices"][0]
     assert first["finish_reason"] == "tool_calls", first
@@ -115,11 +115,11 @@ def check_tools():
                         args.append(function.get("arguments", ""))
         assert done and reasons == ["tool_calls"] and len(ids) == 1 and names == [fn["name"]]
         assert json.loads("".join(args)) == {"id": "KJ-7826"}
-        print("流式工具调用的名称、参数和结束信号通过", flush=True)
+        print("Streamed tool name, arguments and finish event verified.", flush=True)
     messages.extend([first["message"], dict(role="tool", tool_call_id=call["id"], content='{"stock_code":"T-1378"}')])
     last = json.load(chat(messages, tools=tools, max_tokens=64))["choices"][0]
     assert last["finish_reason"] == "stop" and "T-1378" in last["message"]["content"], last
-    print("函数选择、参数和工具结果回传通过", flush=True)
+    print("Tool selection, arguments and result round trip verified.", flush=True)
 
 
 if model.get("backend") in ("gsq-fast", "gsq-arc", "qwen4exp_nf4"):
@@ -153,20 +153,20 @@ def stream(prompt, limit):
     if not (done and len(pieces) > 1 and count == limit and last > first):
         raise RuntimeError(f"Stream interrupted or short: done={done}, pieces={len(pieces)}, usage={count}")
     latency, rate = first - t0, (count - 1)/(last - first)
-    print(f"首字 {latency:.3f} 秒，{count} 词元，约 {rate:.2f} 词元/秒", flush=True)
+    print(f"First content in {latency:.3f} s, {count} tokens at {rate:.2f} tokens/s", flush=True)
     return "".join(pieces), latency, rate
 
 
-text, _, _ = stream("写一篇八百字以上的中文科普文章，解释潮汐与月球的关系。直接写正文。", 192)
-assert "潮汐" in text
+text, _, _ = stream("Explain how the Moon affects ocean tides in an article of at least 800 words. Start with the explanation.", 192)
+assert "tide" in text.lower()
 if args.speed or args.soak:
     # Same prompts as the local NF4 test. Each request starts a fresh chat.
     prompts = list(runpy.run_path(str(root / "tools/workload.py"))["speed"]())
     prompts = [prompt for prompt in prompts[1:] if prompt != "/clear"]
-    print("开始连续生成", flush=True)
+    print("Starting consecutive generations.", flush=True)
     results = [stream(prompt, 384) for prompt in prompts * (6 if args.soak else 1)]
     if args.soak:
         same = sum(result[0] == results[i % len(prompts)][0] for i, result in enumerate(results))
-        print(f"与首轮相同的回答共 {same}/{len(results)} 段")
-    print(f"{len(results)} 轮，首字中位数 {statistics.median(r[1] for r in results):.3f} 秒，"
-          f"生成中位数 {statistics.median(r[2] for r in results):.2f} 词元/秒")
+        print(f"{same}/{len(results)} responses match the first round.")
+    print(f"{len(results)} runs, median time to first content {statistics.median(r[1] for r in results):.3f} s, "
+          f"median decode rate {statistics.median(r[2] for r in results):.2f} tokens/s")

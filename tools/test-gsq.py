@@ -208,7 +208,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             r = await client.post(api.CHAT, json=dict(MESSAGE, enable_thinking=True), headers=AUTH)
             data = await r.json()
             msg = data["choices"][0]["message"]
-            self.assertEqual((msg["reasoning_content"], msg["content"]), ("a", "好"))
+            self.assertEqual((msg["reasoning_content"], msg["content"]), ("a", "\u597d"))
             self.assertEqual(data["usage"]["total_tokens"], 14)
             self.assertEqual(data["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
             child.stdout.feed_data(b"prompt 12 8\nprefill\ntoken 3432\ndone 1 length\n")
@@ -280,14 +280,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         params = api.normalize(dict(MESSAGE, messages=[
             {"role": "developer", "content": "system text"},
             {"role": "assistant", "content": "old reply"},
-            {"role": "user", "content": [{"type": "text", "text": "新问题"}]}]))
+            {"role": "user", "content": [{"type": "text", "text": "New question"}]}]))
         data = api.gsq_native.encode(params, api.CONTEXT)
         header, text = data.split(b"\n", 1)
         self.assertEqual(int(header.split()[0]), len(text))
         self.assertIn(b"Reasoning effort is set to off.", text)
         self.assertTrue(text.endswith(b"<|im_start|>assistant\n<think></think>"))
         self.assertIn(b"<think></think>old reply", text)
-        self.assertIn("新问题".encode(), text)
+        self.assertIn("New question".encode(), text)
 
     def test_xmx_rollback(self):
         testdir = Path(self.tmp.name)
@@ -470,7 +470,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
         events = [json.loads(line)["choices"][0] for line in lines]
         self.assertEqual(events[-1]["finish_reason"], "tool_calls")
         self.assertEqual(events[1]["delta"]["reasoning_content"], "<tool_call>ignore")
-        self.assertEqual(events[2]["delta"]["content"], "好")
+        self.assertEqual(events[2]["delta"]["content"], "\u597d")
         call = events[3]["delta"]["tool_calls"][0]
         self.assertEqual((call["index"], call["function"]["name"]), (0, "inventory"))
 
@@ -506,7 +506,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
             self.emit("local")
             await self.post(tools=[FUNCTION])
             lookup.assert_not_called()
-            for query, opts in [("联网搜索：cats", {}), ("/search cats", {}),
+            for query, opts in [("\u8054\u7f51\u641c\u7d22\uff1acats", {}), ("/search cats", {}),
                                 ("cats", dict(web_search_options={"search_context_size": "medium"}))]:
                 self.emit("answer [1]")
                 r = await self.post(messages=[dict(role="system", content="private"), dict(role="user", content=query)],

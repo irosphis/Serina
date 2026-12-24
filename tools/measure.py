@@ -110,26 +110,26 @@ def generation_stats(folder):
 
 
 def print_report(name, summary):
-    print(f"{name}  退出码 {summary['returncode']}  {summary['stop']}")
+    print(f"{name}  exit code {summary['returncode']}  {summary['stop']}")
     for kind in ("pp", "tg"):
         if kind in summary:
             metric = summary[kind]
-            print(f"{kind}  {metric['tokens']} 词元  {metric['tokens_per_second']:.2f} 词元/秒")
+            print(f"{kind}  {metric['tokens']} tokens  {metric['tokens_per_second']:.2f} tokens/s")
     if "stream" in summary:
         stream = summary["stream"]
-        print(f"长回答 {stream['count']} 次  首字中位数 {stream['median_ttft_ms']} ms  "
-              f"生成中位数 {stream['median_decode_tps']} 词元/秒")
+        print(f"Long replies {stream['count']}  median time to first content {stream['median_ttft_ms']} ms  "
+              f"median decode rate {stream['median_decode_tps']} tokens/s")
     for label in ("all", "chat", "bench"):
         if label not in summary:
             continue
         data = summary[label]
         line = [label]
-        for key, title, unit, index in (("watts", "GPU 均值", "W", 1), ("gpu_c", "GPU 峰值", "°C", 2),
-                                        ("cpu_c", "CPU 峰值", "°C", 2), ("vram_mib", "显存峰值", "MiB", 2)):
+        for key, title, unit, index in (("watts", "mean GPU power", "W", 1), ("gpu_c", "peak GPU", "°C", 2),
+                                        ("cpu_c", "peak CPU", "°C", 2), ("vram_mib", "peak VRAM", "MiB", 2)):
             if key in data:
                 line.append(f"{title} {data[key][index]:.1f} {unit}")
         print("  ".join(line))
-    print(f"记录已保存至 .local/results/{name}/")
+    print(f"Results saved to .local/results/{name}/")
 
 
 def run(name, command, interval=0.25, timeout=900):

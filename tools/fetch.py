@@ -86,14 +86,14 @@ def progress(dest):
 
 def status(dest):
     count, before, total = progress(dest)
-    print(f"已写入 {before / 1e9:.2f} / {total / 1e9:.2f} GB"
-          f"（{before / total:.1%}），{count} 个文件大小符合清单。", flush=True)
+    print(f"Downloaded {before / 1e9:.2f} / {total / 1e9:.2f} GB"
+          f" ({before / total:.1%}). {count} files match the expected sizes.", flush=True)
     if before == total or not (dest / ".fetch.lock").exists():
         return
     with (dest / ".fetch.lock").open() as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            print("当前没有下载任务，可用 bash serina.sh fetch 续传。")
+            print("No download is running. Resume with bash serina.sh fetch.")
             return
         except BlockingIOError:
             pass
@@ -103,9 +103,9 @@ def status(dest):
     speed = (after - before) / (time.monotonic() - start)
     if speed > 0:
         finish = datetime.datetime.now() + datetime.timedelta(seconds=(total - after) / speed)
-        print(f"近 10 秒 {speed / 1e6:.2f} MB/s，按此速度预计 {finish:%m-%d %H:%M} 下完。")
+        print(f"Average over 10 s is {speed / 1e6:.2f} MB/s. Estimated completion at {finish:%m-%d %H:%M}.")
     else:
-        print("近 10 秒没有新增数据，可能在重连或校验。")
+        print("No new bytes in the last 10 s. The downloader may be reconnecting or verifying files.")
 
 
 if __name__ == "__main__":

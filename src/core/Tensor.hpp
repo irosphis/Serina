@@ -24,13 +24,13 @@ enum class DType : uint8_t {
 }
 
 // ============================================================
-// 轻量级 GPU Tensor
+// Lightweight GPU tensor
 // ============================================================
 class Tensor {
 public:
     Tensor() = default;
 
-    // 在 GPU 上分配新 tensor
+    // Allocate a new device tensor.
     static Tensor allocate(Context& ctx,
                            const std::vector<int64_t>& shape,
                            aila::DType dtype = aila::DType::bf16) {
@@ -44,7 +44,7 @@ public:
         return t;
     }
 
-    // 在 pinned host USM 上分配新 tensor（device-accessible，释放走 host_budget_）
+    // Allocate device-accessible pinned host USM charged to host_budget_.
     static Tensor allocate_host(Context& ctx,
                                 const std::vector<int64_t>& shape,
                                 aila::DType dtype = aila::DType::bf16) {
@@ -58,7 +58,7 @@ public:
         return t;
     }
 
-    // 从已有 USM 指针创建 view（不拥有内存）
+    // Borrow an existing USM allocation without taking ownership.
     static Tensor view(Context& ctx, void* ptr,
                        const std::vector<int64_t>& shape,
                        aila::DType dtype = aila::DType::bf16) {
@@ -146,9 +146,9 @@ public:
         return numel() * element_size();
     }
 
-    // 零拷贝 reshape（返回新 Tensor view）
+    // Return a reshaped view without copying data.
     Tensor reshape_view(const std::vector<int64_t>& new_shape) {
-        // 验证元素数量一致
+        // Preserve the element count.
         int64_t new_numel = std::accumulate(new_shape.begin(), new_shape.end(),
                                             (int64_t)1, std::multiplies<int64_t>());
         assert(new_numel == numel());

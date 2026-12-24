@@ -210,7 +210,7 @@ private:
                 nextFrame = "event: done\ndata: " + EncodeJson(data) + "\n\n";
             } else {
                 data["index"] = Json::UInt64(emitted);
-                data["text"] = u8"汉字🙂";
+                data["text"] = u8"\u6c49\u5b57🙂";
                 data["padding"] = padding;
                 nextFrame = "event: token\nid: " + id + ":" + std::to_string(emitted) +
                             "\ndata: " + EncodeJson(data) + "\n\n";

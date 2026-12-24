@@ -29,7 +29,7 @@ std::string config(const std::string& scale, int nc = 2) {
         "{\"model_type\":\"yolo26\",\"format_version\":1,\"task\":\"detect\","
         "\"scale\":\"" + scale + "\",\"input_width\":640,\"input_height\":640,"
         "\"num_classes\":" + std::to_string(nc) +
-        ",\"class_names\":[\"猫\",\"traffic light\"],\"reg_max\":1,"
+        ",\"class_names\":[\"\u732b\",\"traffic light\"],\"reg_max\":1,"
         "\"end2end\":true,\"dtype\":\"float16\",\"strides\":[8,16,32],"
         "\"topology_sha256\":\"" + std::string(kHash) + "\"}";
     return text;
@@ -56,7 +56,7 @@ int main() {
             expect(aila::modelspec::load_from_dir(root.string(), spec, &error), error);
             expect(spec.family == ModelFamily::Yolo26 && spec.yolo26.scale == scale,
                    "scale was not preserved");
-            expect(spec.yolo26.class_names == std::vector<std::string>({u8"猫", "traffic light"}),
+            expect(spec.yolo26.class_names == std::vector<std::string>({u8"\u732b", "traffic light"}),
                    "UTF-8 class names were not preserved");
         }
 

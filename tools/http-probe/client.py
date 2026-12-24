@@ -62,7 +62,7 @@ class SseClient:
         fields["wire_payload_bytes"] = len(raw)
         assert fields["data"]["id"] == self.id, "Crossed client/request data"
         if fields["event"] == "token":
-            assert fields["data"]["text"] == "汉字🙂", "UTF-8 text was changed"
+            assert fields["data"]["text"] == "\u6c49\u5b57🙂", "UTF-8 text was changed"
         self.events.append(fields)
         return fields
 

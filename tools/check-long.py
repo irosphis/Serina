@@ -7,30 +7,35 @@ import re
 import time
 from pathlib import Path
 
-secret = (Path(__file__).resolve().parents[1] / ".local/api/key").read_text().strip()
+root = Path(__file__).resolve().parents[1]
+secret = (root / ".local/api/key").read_text().strip()
+corpus = json.loads((root / "perf/fixtures/inventory-zh.json").read_text(encoding="utf-8"))
 
 
 def query(groups, seed, followup=False):
     rng = random.Random(seed)
     codes = [f"{rng.choice('ABCDEF')}{rng.randrange(10000, 99999)}" for _ in range(3)]
-    places = ["珠海", "佛山", "广州", "武汉", "成都", "长沙", "北京", "天津", "杭州", "厦门", "兰州", "大连"]
-    goods = ["钢笔", "铅笔", "橡皮擦", "练习本", "彩纸", "打印纸", "笔记本", "信封"]
-    # Use an identical distribution of token lengths at each scale.
-    records = [f"仓库盘点记录。档案编号 {seed}。请记住三处移交记录中的验收码。"]
+    # Keep the original multilingual benchmark byte-identical across all window sizes.
+    places, goods = corpus["places"], corpus["goods"]
+    records = [corpus["title"].format(seed=seed)]
     for part in range(4):
         for _ in range(groups):
             a, b = rng.sample(places, 2)
-            records.append(f"{rng.randint(10,28)}日，{a}站向{b}站调拨{rng.choice(goods)}{rng.randint(100,999)}箱，已复核。")
-            records.append(f"{rng.choice(places)}的{rng.choice(goods)}现存{rng.randint(100,999)}件，下一批预计{rng.randint(10,28)}日抵达。")
+            records.append(corpus["transfer"].format(
+                day=rng.randint(10, 28), source=a, destination=b,
+                item=rng.choice(goods), quantity=rng.randint(100, 999)))
+            records.append(corpus["stock"].format(
+                place=rng.choice(places), item=rng.choice(goods),
+                quantity=rng.randint(100, 999), day=rng.randint(10, 28)))
         if part < 3:
-            records.append(f"【重要移交记录】第{'一二三'[part]}次移交的验收码为 {codes[part]}，请准确留存。")
+            records.append(corpus["handoff"].format(ordinal=corpus["ordinals"][part], code=codes[part]))
     # Put the first code close to the beginning.
     records.insert(1, records.pop(1 + groups * 2))
-    records.append("请按照第一次、第二次、第三次移交的顺序输出三条验收码，用英文逗号分隔。只回复验收码。")
+    records.append(corpus["question"])
     messages = [dict(role="user", content="\n".join(records))]
     if followup:
         messages.extend([dict(role="assistant", content=",".join(codes)),
-                         dict(role="user", content="原始盘点记录开头的档案编号是什么？仅输出数字。")])
+                         dict(role="user", content=corpus["followup"])])
     body = dict(model="serina", messages=messages,
                 temperature=0, max_tokens=64, stream=True, stream_options={"include_usage": True})
     conn = http.client.HTTPConnection("127.0.0.1", 8787, timeout=600)
@@ -82,16 +87,16 @@ if __name__ == "__main__":
         groups = 1628 if args.window == 256 else 3248
         big, ok = query(groups, 4687)
         if not args.window * 1000 <= big < args.window * 1024:
-            raise SystemExit("实际输入长度不在预期范围内。")
+            raise SystemExit("Prompt length is outside the expected range.")
         follow_ok = query(groups, 4687, followup=True)[1]
         if not (ok and follow_ok):
-            raise SystemExit(f"请检查 {args.window}K 输入的验收码或追问结果。")
+            raise SystemExit(f"The {args.window}K retrieval or follow-up failed.")
         raise SystemExit(0)
     n, small_ok = query(48, 2718)
     medium_n, medium_ok = query(round(48 * 32000 / n), 9204)
     large_groups = round(48 * 126000 / (n - 110))
     big, ok = query(large_groups, 4687)
     if not (small_ok and medium_ok and ok and 120000 <= big <= 131072):
-        raise SystemExit("请查看实际输入长度与验收码。")
+        raise SystemExit("Check the prompt length and retrieved codes.")
     if not query(large_groups, 4687, followup=True)[1]:
-        raise SystemExit("追问未能找回档案编号。")
+        raise SystemExit("The follow-up did not recover the file number.")

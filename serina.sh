@@ -19,23 +19,23 @@ api_secret() {
     umask 077
     mkdir -p .local/api
     local file=.local/api/key
-    [[ ! -L $file && ! -L .local/api ]] || fail '密钥路径不能是符号链接'
+    [[ ! -L $file && ! -L .local/api ]] || fail 'The key file and its directory must not be symbolic links.'
     chmod 700 .local/api
     if [[ ! -e $file ]]; then
         python3 -I -c 'import secrets
 with open(".local/api/key", "x") as f:
     print("sk-serina-" + secrets.token_hex(32), file=f)'
     fi
-    [[ -f $file && -O $file ]] || fail '请检查 API 密钥文件及其所有者'
+    [[ -f $file && -O $file ]] || fail 'Check that the API key file exists and belongs to your account.'
     chmod 600 "$file"
     AILA_SERVER_API_KEY=$(<"$file")
-    [[ $AILA_SERVER_API_KEY =~ ^sk-serina-[0-9a-f]{64}$ ]] || fail 'API 密钥文件内容异常'
+    [[ $AILA_SERVER_API_KEY =~ ^sk-serina-[0-9a-f]{64}$ ]] || fail 'Invalid API key file format.'
     export AILA_SERVER_API_KEY
 }
 
 token_rate() {
     export SERINA_TPS="${SERINA_TPS:-60}"
-    [[ $SERINA_TPS =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'SERINA_TPS 应为 0 到 999 的整数'
+    [[ $SERINA_TPS =~ ^(0|[1-9][0-9]{0,2})$ ]] || fail 'SERINA_TPS must be an integer from 0 to 999.'
 }
 
 nf4_defaults() {
@@ -49,7 +49,7 @@ inference_defaults() {
     nf4_defaults
     select_gpu
     exec 9>.local/gpu.lock
-    flock -n 9 || fail '已有 Serina 进程占用 A770，请先关闭另一个聊天或 API 进程'
+    flock -n 9 || fail 'Another Serina process is using the A770. Stop that chat or API process first.'
     check_sizes "$weights" models/qwen4-nf4.sizes
     export AILA_Q4E_PLE_PREFETCH="${AILA_Q4E_PLE_PREFETCH:-1}"
     export SERINA_RELEASE_CACHE="${SERINA_RELEASE_CACHE:-1}"
@@ -82,11 +82,11 @@ prepare_aurex() {
 arc_test_lock() {
     mkdir -p .local/src/Aurex/ops/out
     exec 8>.local/src/Aurex/ops/out/gpu_lease.lock
-    flock -w 180 8 || fail '另一个 GPU 测试仍在运行'
+    flock -w 180 8 || fail 'A GPU test is still running.'
 }
 
 arc() {
-    [[ -x $envbin ]] || fail '请先运行 bash serina.sh env'
+    [[ -x $envbin ]] || fail 'First run bash serina.sh env'
     exec "$envbin" -c 'exec "$@"' serina "$@"
 }
 
@@ -94,10 +94,10 @@ select_gpu() {
     local pci="${SERINA_PCI:-0000:03:00.0}"
     local sys="/sys/bus/pci/devices/$pci"
     [[ -r "$sys/vendor" && $(<"$sys/vendor") == 0x8086 && $(<"$sys/device") == 0x56a0 ]] ||
-        fail "在 $pci 未找到 A770（8086:56a0）"
+        fail "No A770 (8086:56a0) detected at $pci."
     local node
-    node=$(readlink -e "/dev/dri/by-path/pci-$pci-render") || fail '缺少 Intel 渲染节点'
-    [[ -c "$node" && -r "$node" && -w "$node" ]] || fail "无法读写 $node"
+    node=$(readlink -e "/dev/dri/by-path/pci-$pci-render") || fail 'Intel render node missing.'
+    [[ -c "$node" && -r "$node" && -w "$node" ]] || fail "Read and write access required for $node."
     local selector=level_zero:0
     # Explicit PP needs the entire Level Zero GPU list for topology validation.
     if [[ ${AILA_PP_DEVICES:-} == *,* ]]; then selector=level_zero:gpu; fi
@@ -108,7 +108,7 @@ check_sizes() {
     local dir=$1 manifest=$2 bytes name
     while read -r bytes name; do
         [[ -f "$dir/$name" && $(stat -c%s "$dir/$name") == "$bytes" ]] ||
-            fail "缺少或未完成 $dir/$name"
+            fail "Missing or incomplete file $dir/$name"
     done < "$manifest"
 }
 
@@ -139,18 +139,18 @@ case "${1:-help}" in
             cmake --build native/build --target Aila SerinaGsqCheck AilaGsqArcTests AilaGsqSparseTests SerinaGsqNative --parallel "${SERINA_JOBS:-3}"'
         ;;
     api-build)
-        [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
+        [[ -f .local/native/build/CMakeCache.txt ]] || fail 'First run bash serina.sh build'
         native_env
         bash tools/gsq-env.sh --gateway-only
         arc bash /serina-src/tools/build-api.sh
         ;;
     test|test-cpu|test-native)
         nf4_defaults
-        [[ -f .local/native/build/CMakeCache.txt ]] || fail '请先运行 bash serina.sh build'
+        [[ -f .local/native/build/CMakeCache.txt ]] || fail 'First run bash serina.sh build'
         if [[ $1 == test-native && ( ${2:-} == --with-dflash2 || -n ${SERINA_DRAFT_DIR:-} ) ]]; then
             # This optional real-model test must not share the card with the API.
             exec 9>.local/gpu.lock
-            flock -n 9 || fail '已有 Serina 进程占用 A770，请先关闭另一个聊天或 API 进程'
+            flock -n 9 || fail 'Another Serina process is using the A770. Stop that chat or API process first.'
             check_sizes "$weights" models/qwen4-nf4.sizes
             draft="${SERINA_DRAFT_DIR:-$PWD/models/draft}"
             check_sizes "$draft" models/dflash2.sizes
@@ -207,9 +207,9 @@ case "${1:-help}" in
         token_rate
         select_gpu
         exec 9>.local/gpu.lock
-        flock -n 9 || fail 'A770 已使用。请先停止 API 或使用当前 API'
+        flock -n 9 || fail 'The A770 is busy. Use the existing API or stop it first.'
         arc_test_lock
-        [[ -x .local/native/build/SerinaGsqNative ]] || fail '请先运行 bash serina.sh build'
+        [[ -x .local/native/build/SerinaGsqNative ]] || fail 'First run bash serina.sh build'
         shift
         mapfile -t shards < <(cut -d' ' -f3 tools/gsq.lock)
         arc /serina/native/build/SerinaGsqNative "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$weights" "$@"
@@ -221,7 +221,7 @@ case "${1:-help}" in
             arc_test_lock
             check_bin=AilaGsqArcTests
         fi
-        [[ -x .local/native/build/$check_bin ]] || fail '请先运行 bash serina.sh build'
+        [[ -x .local/native/build/$check_bin ]] || fail 'First run bash serina.sh build'
         shift
         mapfile -t shards < <(cut -d' ' -f3 tools/gsq.lock)
         arc "/serina/native/build/$check_bin" "$PWD/models/gsq325/${shards[0]}" "$PWD/models/gsq325/${shards[1]}" "$@"
@@ -254,18 +254,18 @@ case "${1:-help}" in
         printf '%s\n' "$AILA_SERVER_API_KEY"
         ;;
     api|api-phone|api-chatbox)
-        [[ $# == 1 ]] || fail 'API 启动命令不接受附加参数'
+        [[ $# == 1 ]] || fail 'The API startup command takes no extra arguments.'
         exec bash tools/api-service.sh
         ;;
     _api-serve)
-        [[ $# == 1 ]] || fail 'API 启动命令不接受附加参数'
+        [[ $# == 1 ]] || fail 'The API startup command takes no extra arguments.'
         backend=nf4
         [[ ! -f .local/api/backend ]] || backend=$(<.local/api/backend)
         if [[ $backend == gsq325 || $backend == gsq-arc || $backend == gsq-fast ]]; then
             if [[ $backend != gsq325 ]]; then token_rate; fi
             select_gpu
             exec 9>.local/gpu.lock
-            flock -n 9 || fail '已有 Serina 进程占用 A770'
+            flock -n 9 || fail 'Another Serina process is using the A770.'
             api_secret
             if [[ $backend == gsq-fast ]]; then
                 exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --arc-fast
@@ -280,12 +280,12 @@ case "${1:-help}" in
             native=
             envbin="$PWD/.local/http-env/bin/serina-arc"
         fi
-        [[ -x $envbin && -x .local/${native}http/AilaServer && -x .local/${native}build/AilaWorker ]] || fail '请先运行 bash serina.sh api-build'
+        [[ -x $envbin && -x .local/${native}http/AilaServer && -x .local/${native}build/AilaWorker ]] || fail 'First run bash serina.sh api-build'
         inference_defaults
         api_secret
-        [[ -x .local/gsq-python/bin/python3 ]] || fail '请先运行 bash serina.sh api-build 安装网关'
+        [[ -x .local/gsq-python/bin/python3 ]] || fail 'Run bash serina.sh api-build to install the gateway.'
         context=${SERINA_API_CONTEXT:-262144}
-        [[ $context =~ ^(32768|65536|131072|262144|524288)$ ]] || fail 'SERINA_API_CONTEXT 可选 32768、65536、131072、262144 或 524288'
+        [[ $context =~ ^(32768|65536|131072|262144|524288)$ ]] || fail 'SERINA_API_CONTEXT must be 32768, 65536, 131072, 262144 or 524288.'
         export AILA_SERVER_EXIT_ON_WORKER_FAULT=1
         export SERINA_FIT_OUTPUT="${SERINA_FIT_OUTPUT:-1}"
         export SERINA_TOOL_RECOVERY="${SERINA_TOOL_RECOVERY:-1}"
@@ -307,7 +307,7 @@ case "${1:-help}" in
         export AILA_Q4E_TWO_CHAT_CACHE="${AILA_Q4E_TWO_CHAT_CACHE:-$cache_default}"
         export AILA_Q4E_RESIDENT_SESSIONS="${AILA_Q4E_RESIDENT_SESSIONS:-1}"
         chunk=${SERINA_API_CHUNK:-8192}
-        [[ $chunk =~ ^[1-9][0-9]{0,3}$ && $chunk -le 8192 ]] || fail 'SERINA_API_CHUNK 应为 1 到 8192 的整数'
+        [[ $chunk =~ ^[1-9][0-9]{0,3}$ && $chunk -le 8192 ]] || fail 'SERINA_API_CHUNK must be an integer from 1 to 8192.'
         exec .local/gsq-python/bin/python3 -I tools/gsq-api.py --nf4 "$envbin" -c 'exec "$@"' serina "/serina/${native}http/AilaServer" --model "$(realpath "$weights")" --worker "/serina/${native}build/AilaWorker" \
             --model-id serina --no-webui \
             --context "$context" --max-new-tokens auto --prefill-chunk-size "$chunk" --sessions 1 \
@@ -315,7 +315,7 @@ case "${1:-help}" in
         ;;
     smoke|chat|ask|bench)
         inference_defaults
-        [[ -x .local/${cli#/serina/} ]] || fail '请先运行 bash serina.sh build'
+        [[ -x .local/${cli#/serina/} ]] || fail 'First run bash serina.sh build'
         action=$1
         shift
         args=(--model "$(realpath "$weights")" --max-seq "${SERINA_CONTEXT:-4096}"
@@ -334,17 +334,17 @@ case "${1:-help}" in
                 check_sizes "$PWD/models/draft" models/dflash2.sizes
                 args+=(--no-mtp --dflash2-model "$PWD/models/draft")
                 ;;
-            *) fail "SERINA_ACCEL 可选 plain、mtp、dflash2" ;;
+            *) fail "SERINA_ACCEL must be plain, mtp or dflash2." ;;
         esac
         case "$action" in
             smoke)
                 arc "$cli" "${args[@]}" --max-new-tokens 64 --messages-json - --no-stream "$@" \
-                    <<<'{"messages":[{"role":"user","content":"请只回复计算结果，不要解释。17 加 25 等于多少？"}]}' ;;
+                    <<<'{"messages":[{"role":"user","content":"What is 17 plus 25? Reply with the number only."}]}' ;;
             ask) arc "$cli" "${args[@]}" --messages-json - --no-stream "$@" ;;
             bench) arc "$cli" "${args[@]}" --bench --bench-warmup 1 --bench-iters 3 --bench-pp 512 --bench-tg 128 "$@" ;;
             chat) arc "$cli" "${args[@]}" "$@" ;;
         esac
         ;;
-    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-pp|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [设备IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident [--xmx-prefill]] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|xmx-on|xmx-off|nf4-enable}' ;;
-    *) fail "未知步骤 $1" ;;
+    help|-h|--help) printf '%s\n' 'bash serina.sh {env|probe|build|test|test-cpu|test-native [--with-dflash2]|test-pp|test-aurex|fetch|fetch-draft|status|verify|smoke|check|ask|bench|speed|soak|chat|api-build|api|api-key|api-test [--speed|--soak]|api-doctor [PEER_IP]|gsq-env|gsq-fetch|gsq-verify|gsq-check [--layer 0..39]|gsq-arc [--layer 0..40] [--bench]|gsq-sparse [--long]|gsq-native {--prompt TEXT|--self-test} [--slots N|--resident [--xmx-prefill]] [--context N] [--no-think] [--max-tokens N] [--verify-mtp]|gsq-status|gsq-enable|arc-enable|fast-enable|xmx-on|xmx-off|nf4-enable}' ;;
+    *) fail "Unknown command $1" ;;
 esac

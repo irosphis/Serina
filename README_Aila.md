@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>High-performance LLM &amp; Multimodal Inference Engine for Intel Arc GPUs</b><br>
-  <a href="README_zh.md">简体中文</a> &middot;
+  <a href="README.md">Project Serina</a> &middot;
   <a href="docs/inference-server.md">HTTP/SSE Server</a> &middot;
   <a href="docs/C_API.md">C API</a> &middot;
   <a href="docs/Environment_Variables.md">Environment Variables</a> &middot;
@@ -24,7 +24,7 @@
 - **🌐 Unified Console WebUI & Obsidian Monochrome TUI (`AilaServer`)** — Isolated C++17 Drogon server (Windows named pipes & Linux POSIX pipes) powering `/v1/chat/completions` (SSE streaming, reasoning budget, cross-turn `tool_call_id` reuse, LCP prefix caching & snapshot preservation on cancel, up to **16 vision images**, continuous batching), `/v1/audio/*`, and `/v1/vision/detections`. Includes the redesigned **Unified Console WebUI** (Chat with `>10K` incremental Markdown streaming and pure-decode `tok/s`, live Monitor with `GET /api/telemetry` 1 Hz DXGI/PDH telemetry & MoE residency honeycomb, Media Lab, Config, Logs) plus the interactive **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`, `--tui-seam block|smooth|tri`).
 - **🐧 Native Linux Intel Arc Support** — Linux x64 support for `Qwen4Exp` (`262K` INT8 KV, DFlash 2) and native `AilaServer` / `AilaWorker`, plus batched `process_madvise` PLE page prefetching (`AILA_Q4E_PLE_PREFETCH=1`).
 - **🎙️ Full Multimodal Suite** — Qwen4 / Qwen3.8 / Qwen3.5 Vision, Qwen3-ASR (offline + streaming), Qwen3-ForcedAligner, Qwen3-TTS (ICL & x-vector zero-shot voice cloning, CustomVoice, VoiceDesign, 24 kHz streaming PCM, RTF `0.89`), DiffusionGemma-26B-A4B block diffusion, and NMS-free YOLO26 detection.
-- **🖥️ Multi-GPU Serving (`PP` / `DP` / `PD`)** — Three zero-P2P multi-GPU modes on `AilaServer` for dual Intel Arc A770 (DG2, validated with thanks to **`大地女神`** for providing the dual-A770 test host): Pipeline Parallelism (`--pp-devices`, `qwen4exp_nf4`, auto VRAM-weighted split on heterogeneous DG2) for single-stream speed & 512K VRAM pooling, Data Parallelism (`--dp-devices`) for concurrent throughput scaling, and Prefill-Decode Disaggregation (`--pd-prefill-devices` / `--pd-decode-devices`) over OS named shared memory for tail-latency SLA isolation, with complex topology guards and Windows shared-memory `--ple-host-ram` deduplication — see [docs/multi-gpu.md](docs/multi-gpu.md).
+- **🖥️ Multi-GPU Serving (`PP` / `DP` / `PD`)** — Three zero-P2P multi-GPU modes on `AilaServer` for dual Intel Arc A770 (DG2, validated with thanks to **`Dadi Nüshen`** for providing the dual-A770 test host): Pipeline Parallelism (`--pp-devices`, `qwen4exp_nf4`, auto VRAM-weighted split on heterogeneous DG2) for single-stream speed & 512K VRAM pooling, Data Parallelism (`--dp-devices`) for concurrent throughput scaling, and Prefill-Decode Disaggregation (`--pd-prefill-devices` / `--pd-decode-devices`) over OS named shared memory for tail-latency SLA isolation, with complex topology guards and Windows shared-memory `--ple-host-ram` deduplication — see [docs/multi-gpu.md](docs/multi-gpu.md).
 - **🔌 Stable Isolated C API** — Split-layout `AilaShared.dll` & `AilaInference.dll` host proxies with zero oneAPI imports for Python, C#, Rust, Go, and ComfyUI embedding — see [docs/C_API.md](docs/C_API.md).
 
 ---
@@ -39,7 +39,7 @@
     </td>
     <td align="center" width="50%">
       <img src="assets/webui-monitor.png" alt="Aila Unified Console WebUI Monitor" width="100%">
-      <br><sub><b>Unified Console — Live Monitor</b> (live decode/prefill sparklines, VRAM/PLE telemetry, MoE 63.4% honeycomb, <code>DFlash2 B=8</code>, active slot gauges)</sub>
+      <br><sub><b>Monitor at startup</b> (English interface with a simulated starting state). See the <a href="https://github.com/Blackwood416/Aila/blob/1050aca95b26a2d8b2c144a972e7fb75e9710198/assets/webui-monitor.png">upstream monitor under load</a> for live telemetry.</sub>
     </td>
   </tr>
 </table>
@@ -102,7 +102,7 @@
 
 ### Multi-GPU Benchmarks (Dual Intel Arc A770 16 GB, Windows 11, `Qwen4-35B-A3B BNB NF4`)
 
-Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2, `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`, Warmup ON). Special thanks to **`大地女神`** for providing the dual-A770 test host. See [docs/multi-gpu.md](docs/multi-gpu.md) for full topology guards and stress-test details.
+Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `32.0.101.9261`, oneAPI 2026.2, `--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`, Warmup ON). Special thanks to **`Dadi Nüshen`** for providing the dual-A770 test host. See [docs/multi-gpu.md](docs/multi-gpu.md) for full topology guards and stress-test details.
 
 #### Mode Comparison (`PP=2` vs `DP=2` vs `PD 1P1D`)
 
@@ -215,7 +215,7 @@ Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/En
 
 ### Multi-GPU Serving (`PP` / `DP` / `PD`)
 
-Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thanks to **`大地女神`** for lending the dual-A770 machine; full guide, topology limits & benchmarks in [docs/multi-gpu.md](docs/multi-gpu.md)):
+Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thanks to **`Dadi Nüshen`** for lending the dual-A770 machine; full guide, topology limits & benchmarks in [docs/multi-gpu.md](docs/multi-gpu.md)):
 
 > **Scope & limits**: Official validation covers dual **DG2 A770 16 GB** (`PP` currently supports `qwen4exp_nf4` only; `3+` cards and heterogeneous DG2 are experimental; Xe2/iGPU/non-Intel and cross-arch PP are rejected by default). On **Windows**, `--ple-host-ram` deduplicates to a single `11.92 GiB` shared arena across DP/PD workers (`AILA_Q4E_PLE_SHM=1`); on **Linux**, `--ple-host-ram` currently allocates per worker. Omit `--pp-split` on heterogeneous DG2 (e.g., A770+A750) for automatic VRAM-weighted splitting.
 

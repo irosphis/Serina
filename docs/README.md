@@ -1,12 +1,17 @@
-# Aila Documentation Index
+# Serina and Aila documentation
 
-Architecture guides, API references, operational runbooks, and model notes for **Aila**. All technical documentation under `docs/` is maintained in English; `README_zh.md` provides a Chinese project overview.
+This index covers Project Serina and the underlying Aila engine. The Serina guides describe the Linux launcher and its private API.
 
 ## Getting Started & Platforms
 
 | Document | Summary |
 | :--- | :--- |
-| [README.md](../README.md) / [README_zh.md](../README_zh.md) | Project overview, quick start, WebUI/TUI showcase, single- & multi-GPU benchmarks |
+| [Serina quick start](../README.md) | Install the NF4 backend, build, and manage the API |
+| [Phone and desktop clients](phone.md) | Authentication, Tailscale, tools, streaming, and troubleshooting |
+| [GSQ 3.25](gsq325.md) | Alternative backends and deployment checks |
+| [Engine comparison](engines.md) | Aila, Aurex, and Strata on Intel Arc |
+| [Measurements](measurements.md) and [dual Arc planning](dual-arc.md) | Performance, thermals, and memory planning |
+| [Aila overview](../README_Aila.md) | Upstream features, interface, and hardware support |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Cross-repo (`Aila` + `Aurex`) build/test gates and pull request workflow |
 | [Linux-A770.md](Linux-A770.md) | Building and running `Aila` CLI, DFlash 2, and `AilaServer` (`systemd`) on Linux x64 |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Common Windows & Linux build, driver, runtime isolation, and memory fixes |

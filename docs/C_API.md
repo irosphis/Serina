@@ -561,7 +561,7 @@ The simplest API — one call handles everything: tokenization, optional voice c
 aila_synthesize(engine, "Hello world!", NULL, NULL, NULL, NULL, NULL, "output.wav");
 
 // Voice cloning from reference audio
-aila_synthesize(engine, "你好世界", "./reference_speaker.wav", NULL, NULL, NULL, NULL, "cloned.wav");
+aila_synthesize(engine, "Hello, world.", "./reference_speaker.wav", NULL, NULL, NULL, NULL, "cloned.wav");
 
 // CustomVoice (named speaker)
 aila_synthesize(engine, "Hello!", NULL, "vivian", NULL, NULL, NULL, "output.wav");

@@ -83,7 +83,7 @@ class ToolRunner(http.Runner):
             http.check(len(calls) == 1 and calls[0]["function"]["name"] == "weather" and
                        semantic["finish_reason"] == "tool_calls", "Named choice did not return one weather call")
             arguments = http.strict_json(calls[0]["function"]["arguments"])
-            http.check(arguments == {"city": "北京" if self.mode == "fake" else "Beijing"},
+            http.check(arguments == {"city": "\u5317\u4eac" if self.mode == "fake" else "Beijing"},
                        f"Tool argument differs from the requested city: {arguments!r}")
             results.append(record)
         return results
@@ -190,7 +190,7 @@ class ToolRunner(http.Runner):
         http.check([call["function"]["name"] for call in multiple["tool_calls"]] == ["weather", "calc"],
                    "Multiple tool calls were dropped or reordered")
         large, large_record = self.pair("long_arguments", self.payload("long"))
-        http.check(http.strict_json(large["tool_calls"][0]["function"]["arguments"]) == {"city": "北京🙂" * 2400},
+        http.check(http.strict_json(large["tool_calls"][0]["function"]["arguments"]) == {"city": "\u5317\u4eac🙂" * 2400},
                    "Long tool arguments changed across bounded SSE frames")
         http.check(large["usage"]["completion_tokens"] == 26 and large_record["stream"]["content_frames"] >= 6,
                    "Long token fragments did not exercise tool frame subdivision")

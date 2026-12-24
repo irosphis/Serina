@@ -784,7 +784,7 @@
     alignFile: null,
     alignAudioUrl: '',
     alignText: '',
-    alignLang: 'Chinese',
+    alignLang: 'English',
     alignRecording: false,
     alignRecClock: '00:00',
     alignRecorder: null,
@@ -996,7 +996,7 @@
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignTextLabel')) + '</span></div>' +
         '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignLangLabel')) + '</span></div>' +
-        '<input id="media-align-lang" type="text" value="' + esc(mediaState.alignLang || 'Chinese') + '" placeholder="Chinese / English">' +
+        '<input id="media-align-lang" type="text" value="' + esc(mediaState.alignLang || 'English') + '" placeholder="Chinese / English">' +
         '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + alignLangChips + '</div></div>' +
         '<div class="media-actions-row">' +
         '<button id="media-align-mic-btn" class="btn btn-sm' + (mediaState.alignRecording ? ' btn-danger is-recording' : '') + '" type="button"' +
@@ -1322,7 +1322,7 @@
     const fd = new FormData();
     fd.append('file', file, file.name || 'audio.wav');
     fd.append('text', text);
-    const lang = (mediaState.alignLang || 'Chinese').trim();
+    const lang = (mediaState.alignLang || 'English').trim();
     if (lang) fd.append('language', lang);
 
     mediaState.alignBusy = true;
@@ -1620,7 +1620,7 @@
         const alignLangChip = e.target.closest('[data-align-lang]');
         if (alignLangChip) {
           captureMediaInputsBeforeRender();
-          mediaState.alignLang = alignLangChip.dataset.alignLang || 'Chinese';
+          mediaState.alignLang = alignLangChip.dataset.alignLang || 'English';
           renderMediaLab();
           return;
         }
@@ -1801,10 +1801,6 @@
         }
       }
     },
-    onLangChange() {
-      if (isLogsModalOpen()) renderLogsModal();
-      if ($('media-modal') && !$('media-modal').classList.contains('hidden')) renderMediaLab();
-    },
     buildMultimodalExamples(baseUrl, authRequired = false) {
       const curlAuth = authRequired ? '  -H "Authorization: Bearer YOUR_API_KEY" \\\n' : '';
       const pyHeadersArg = authRequired ? ', headers={"Authorization": "Bearer YOUR_API_KEY"}' : '';
@@ -1819,12 +1815,12 @@
           '# 5. ForcedAligner word/char timestamps\n' +
           'curl -s "' + baseUrl + '/v1/audio/alignments" \\\n' +
           curlAuth +
-          '  -F "file=@sample.wav" -F "text=你好，我是艾丽亚。" -F "language=Chinese"\n\n' +
+          '  -F "file=@sample.wav" -F "text=Hello, I am Aila." -F "language=English"\n\n' +
           '# 6. TTS text-to-speech\n' +
           'curl -s "' + baseUrl + '/v1/audio/speech" \\\n' +
           curlAuth +
           '  -H "Content-Type: application/json" \\\n' +
-          '  -d \'{"input":"你好，欢迎使用 Aila 推理服务。","response_format":"wav"}\' -o speech.wav\n\n' +
+          '  -d \'{"input":"Welcome to Aila.","response_format":"wav"}\' -o speech.wav\n\n' +
           '# 7. YOLO26 object detection\n' +
           'curl -s "' + baseUrl + '/v1/vision/detections" \\\n' +
           curlAuth +
@@ -1832,7 +1828,7 @@
         python: '\n# Multimodal endpoints (ASR / ForcedAligner / TTS / YOLO)\n' +
           'import requests\n' +
           'asr = requests.post("' + baseUrl + '/v1/audio/transcriptions", files={"file": open("sample.wav", "rb")}' + pyHeadersArg + ').json()\n' +
-          'aln = requests.post("' + baseUrl + '/v1/audio/alignments", files={"file": open("sample.wav", "rb")}, data={"text": "你好，我是艾丽亚。", "language": "Chinese"}' + pyHeadersArg + ').json()\n' +
+          'aln = requests.post("' + baseUrl + '/v1/audio/alignments", files={"file": open("sample.wav", "rb")}, data={"text": "Hello, I am Aila.", "language": "English"}' + pyHeadersArg + ').json()\n' +
           'wav = requests.post("' + baseUrl + '/v1/audio/speech", json={"input": "Hello Aila", "response_format": "wav"}' + pyHeadersArg + ').content\n' +
           'det = requests.post("' + baseUrl + '/v1/vision/detections", files={"image": open("photo.jpg", "rb")}, data={"confidence": "0.25"}' + pyHeadersArg + ').json()\n',
         js: '\n// Multimodal endpoints (ASR / TTS / YOLO)\n' +

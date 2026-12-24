@@ -5,8 +5,8 @@
     "sample_rate": 24000,
     "samples_24k": 43200,
     "duration_sec": 1.8,
-    "ref_text": "这是一个错事。",
-    "target_text": "你好，世界。",
+    "ref_text": "\u8fd9\u662f\u4e00\u4e2a\u9519\u4e8b\u3002",
+    "target_text": "\u4f60\u597d\uff0c\u4e16\u754c\u3002",
     "speaker_embedding_dim": 1024,
     "speaker_embedding_norm": 10.041305541992188,
     "speaker_embedding_first_5": [

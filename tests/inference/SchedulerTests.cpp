@@ -860,7 +860,7 @@ void TestOrdinaryFailuresStayLocal() {
 void TestUtf8ErrorsPreserveTypedProgress() {
     struct ErrorCase { std::string input; std::string expected; };
     const std::string twoByte = u8"é";
-    const std::string threeByte = u8"中";
+    const std::string threeByte = u8"\u4e2d";
     const std::string fourByte = "\xf0\x9f\x98\x80";
     const std::vector<ErrorCase> cases{
         {std::string(1023, 'x') + twoByte + " tail", std::string(1023, 'x')},

@@ -1282,11 +1282,6 @@
         drawExpertHexGrid(mon.lastData.engine, true);
       }
     },
-    onLangChange() {
-      if (mon.lastData) {
-        renderTelemetry(mon.lastData, { forceHex: true });
-      }
-    },
     onStreamingChange() {
       schedulePoll();
       if (!document.hidden) pollTelemetry();

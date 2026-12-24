@@ -302,7 +302,7 @@ int argmax(Context& ctx, Tensor& logits, int vocab_size) {
 }
 
 // ============================================================
-// Top-k Sampling (CPU 端)
+// CPU top-k sampling
 // ============================================================
 int topk_sample(Context& ctx, Tensor& logits, int vocab_size,
                  float temperature, int top_k) {

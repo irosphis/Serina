@@ -373,7 +373,7 @@ bool compute_mel_spectrogram(const std::vector<float>& samples_16k,
         return false;
     }
 
-    // 动态计算帧数。在 PyTorch（center=True）中，帧数为 n_samples / hop_length + 1
+    // With PyTorch centering, the frame count is floor(n_samples / hop_length) + 1.
     int n_frames = static_cast<int>(n_samples / hop_length + 1);
     int actual_frames = n_frames;
 
@@ -412,7 +412,7 @@ bool compute_mel_spectrogram(const std::vector<float>& samples_16k,
             float angle_step = -2.0f * static_cast<float>(M_PI) * k / n_fft;
             for (int n = 0; n < n_fft; ++n) {
                 int idx = reflect_idx(start + n);
-                // 边界保护：以防反射后仍然越界（在极其短的音频上可能出现）
+                // Very short signals may still be out of bounds after reflection.
                 if (idx < 0) idx = 0;
                 else if (idx >= static_cast<int>(n_samples)) idx = static_cast<int>(n_samples) - 1;
 

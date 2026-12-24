@@ -117,7 +117,7 @@ def framework_errors(directory):
 
 
 def fake_text(token_id):
-    return ("é中🙂" * 450) + f":{token_id:03d};\n"
+    return ("é\u4e2d🙂" * 450) + f":{token_id:03d};\n"
 
 
 def write_fake_tokenizer(directory, backend, tools=False):
@@ -154,7 +154,7 @@ def write_fake_tokenizer(directory, backend, tools=False):
         special.update({f"<|tool_{name}|>": 2010 + index for index, name in enumerate(
             ("json", "xml", "parallel", "malformed", "plain", "long", "unknown", "unfinished"))})
         special.update({"<tool_call>": 2018, "</tool_call>": 2019})
-        fragments = ('<tool_call>{"name":"weather","arguments":{"city":"', "北京🙂" * 100, '"}}</tool_call>')
+        fragments = ('<tool_call>{"name":"weather","arguments":{"city":"', "\u5317\u4eac🙂" * 100, '"}}</tool_call>')
         for index, text in enumerate(fragments):
             vocab["".join(byte_map[byte] for byte in text.encode("utf-8"))] = 1400 + index
     vocab.update(special)
@@ -905,7 +905,7 @@ class Runner:
         compat_semantic = validate_completion(compat_value, 4, self.model_id)
         self.remember_id(compat_value["id"])
         if self.mode == "fake":
-            check(compat_semantic["finish_reason"] == "stop" and compat_semantic["content"] == ("é中🙂" * 450),
+            check(compat_semantic["finish_reason"] == "stop" and compat_semantic["content"] == ("é\u4e2d🙂" * 450),
                   f"Stop sequence did not cleanly truncate fake output: {compat_semantic!r}")
         self.idle()
         return {"initial_health": healthy, "models": models, "model_query": timing,
@@ -983,7 +983,7 @@ class Runner:
         maximum = 8 if self.mode == "fake" else 24
         messages = [
             {"role": "system", "content": "Answer briefly, using the details in the conversation."},
-            {"role": "user", "content": "Remember the color violet and the number seven. 记住这两个信息。"},
+            {"role": "user", "content": "Remember the color violet and the number seven. \u8bb0\u4f4f\u8fd9\u4e24\u4e2a\u4fe1\u606f\u3002"},
             {"role": "assistant", "content": "I will remember violet and seven.",
              "reasoning_content": "The user supplied a color and a number."},
             {"role": "user", "content": [

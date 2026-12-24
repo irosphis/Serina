@@ -5,14 +5,14 @@
   },
   {
     "role": "user",
-    "content": "我叫Alice，请记住。"
+    "content": "My name is Alice. Please remember it."
   },
   {
     "role": "assistant",
-    "content": "好的，我记住了。"
+    "content": "I will remember your name."
   },
   {
     "role": "user",
-    "content": "我叫什么？请简短回答。 /no_think"
+    "content": "What is my name? Keep your answer short. /no_think"
   }
 ]

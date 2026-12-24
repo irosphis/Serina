@@ -9,7 +9,7 @@
 #include <iterator>
 
 // ============================================================
-// ModelWeights 实现
+// Model weights
 // ============================================================
 
 Tensor& ModelWeights::get(const std::string& name) {
@@ -142,7 +142,7 @@ size_t ModelWeights::release_unused_shards(const std::vector<std::string>& keep_
 
 
 // ============================================================
-// DataType -> aila::DType 转换
+// Convert the file data type to aila::DType.
 // ============================================================
 
 aila::DType to_aila_dtype(DataType dt) {
@@ -159,7 +159,7 @@ aila::DType to_aila_dtype(DataType dt) {
 }
 
 // ============================================================
-// 解析 safetensors JSON header
+// Parse the safetensors JSON header.
 // ============================================================
 
 std::vector<std::string> ParseHeader(const std::string& header,
@@ -180,7 +180,6 @@ std::vector<std::string> ParseHeader(const std::string& header,
             TensorMeta meta;
             meta.shape.ndims = 0;
 
-            // dtype 转换
             if (dtype == "F16" || dtype == "float16") {
                 meta.dtype = DT_F16;
             } else if (dtype == "BF16" || dtype == "bfloat16") {
@@ -223,7 +222,7 @@ std::vector<std::string> ParseHeader(const std::string& header,
 }
 
 // ============================================================
-// 将单个 tensor 从 mmap 加载到 GPU, 返回 Tensor 对象
+// Upload one memory-mapped tensor to the GPU.
 // ============================================================
 
 static Tensor LoadTensorToGPU(const uint8_t* mmap_base_ptr,
@@ -232,7 +231,6 @@ static Tensor LoadTensorToGPU(const uint8_t* mmap_base_ptr,
     size_t size_in_bytes = meta.byte_offset_end - meta.byte_offset_start;
     const void* host_src_ptr = mmap_base_ptr + meta.byte_offset_start;
 
-    // 构造 shape vector
     std::vector<int64_t> shape(meta.shape.dims, meta.shape.dims + meta.shape.ndims);
     aila::DType dnnl_dtype = to_aila_dtype(meta.dtype);
     // Use owning tensor so replacement/free lifecycle is correct.
@@ -272,19 +270,17 @@ Tensor& ModelWeights::upload(const std::string& name) {
 
 
 // ============================================================
-// 主加载函数
+// Load all tensors from a safetensors file.
 // ============================================================
 
 ModelWeights LoadSafetensors(const std::string& path, Context& ctx) {
     ModelWeights weights;
 
     try {
-        // 打开 mmap 文件
         weights.mmap_file_ = std::make_unique<MemoryMappedFile>(path);
         weights.shard_paths_.push_back(path);
         const uint8_t* raw_ptr = weights.mmap_file_->data();
 
-        // 解析 header
         uint64_t header_size = *reinterpret_cast<const uint64_t*>(raw_ptr);
         std::string json_str(reinterpret_cast<const char*>(raw_ptr + 8), header_size);
         AILA_LOG_INFO("[SafeTensors] Header size: %llu bytes", (unsigned long long)header_size);
@@ -295,7 +291,6 @@ ModelWeights LoadSafetensors(const std::string& path, Context& ctx) {
         auto layer_names = ParseHeader(json_str, metadata);
         AILA_LOG_INFO("[SafeTensors] Found %zu tensors", layer_names.size());
 
-        // 加载所有 tensor 到 GPU
         size_t total_bytes = 0;
         int success = 0;
         int fail = 0;

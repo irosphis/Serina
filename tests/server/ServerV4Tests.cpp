@@ -518,7 +518,7 @@ void TestForcedAlignerConfigAndPayload() {
            "ToJson emits align_model");
     Expect(jsonOut["restart_required"]["align_max_seq"].asUInt() == 8192u, "ToJson emits align_max_seq");
 
-    const std::string rawText = std::string("\xE4\xBD\xA0\xE5\xA5\xBD"); // "你好" (6 bytes UTF-8)
+    const std::string rawText = std::string("\xE4\xBD\xA0\xE5\xA5\xBD"); // "\u4f60\u597d" (6 bytes UTF-8)
     std::vector<std::byte> attachment;
     attachment.reserve(rawText.size());
     for (unsigned char ch : rawText) attachment.push_back(static_cast<std::byte>(ch));

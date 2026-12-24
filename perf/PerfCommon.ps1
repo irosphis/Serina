@@ -213,7 +213,7 @@ function Get-AilaWindowsPathKey {
 function Get-AilaCanonicalWindowsPathKey {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $cleaned = $Path.Trim().Trim('"').Replace('/', '\')
+    $cleaned = $Path.Trim().Trim('"').Replace([IO.Path]::AltDirectorySeparatorChar, [IO.Path]::DirectorySeparatorChar)
     $fullPath = [System.IO.Path]::GetFullPath($cleaned)
     $pathRoot = [System.IO.Path]::GetPathRoot($fullPath)
     if ([string]::IsNullOrWhiteSpace($pathRoot)) {
@@ -264,9 +264,10 @@ function Test-AilaCanonicalPathKeyWithinRootKey {
         [Parameter(Mandatory = $true)][string]$RootKey
     )
 
-    $rootPrefix = if ([System.IO.Path]::EndsInDirectorySeparator($RootKey)) { $RootKey } else { $RootKey + '\' }
-    return $PathKey.Equals($RootKey, [System.StringComparison]::OrdinalIgnoreCase) -or
-        $PathKey.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $comparison = if ($separator -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $rootPrefix = if ([IO.Path]::EndsInDirectorySeparator($RootKey)) { $RootKey } else { $RootKey + $separator }
+    return $PathKey.Equals($RootKey, $comparison) -or $PathKey.StartsWith($rootPrefix, $comparison)
 }
 
 function Test-AilaPathWithinRoot {

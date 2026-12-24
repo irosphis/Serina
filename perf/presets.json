@@ -120,7 +120,7 @@
           "maxTokens": 16,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectContainsAny": ["2", "二", "两"]
+          "expectContainsAny": ["2", "\u4e8c", "\u4e24"]
         },
         {
           "name": "q35_multiturn_smoke",
@@ -133,7 +133,7 @@
           "topP": 0.95,
           "seed": 42,
           "expectNonEmpty": true,
-          "expectContainsAny": ["Alice", "alice", "爱丽丝"]
+          "expectContainsAny": ["Alice", "alice", "\u7231\u4e3d\u4e1d"]
         },
         {
           "name": "q35_08_bnb_nf4_smoke",
@@ -142,7 +142,7 @@
           "maxTokens": 16,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectContainsAny": ["2", "二", "两"]
+          "expectContainsAny": ["2", "\u4e8c", "\u4e24"]
         },
         {
           "name": "q35_4_smoke",
@@ -316,7 +316,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(2|二|两)(\\s*只)?(\\s*(成鸟|鸟))?\\s*$"
+          "expectRegex": "^\\s*(2|\u4e8c|\u4e24)(\\s*\u53ea)?(\\s*(\u6210\u9e1f|\u9e1f))?\\s*$"
         },
         {
           "name": "q35_08_rooster_big_smoke",
@@ -325,7 +325,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(1|一)(\\s*只)?(\\s*鸡)?\\s*$"
+          "expectRegex": "^\\s*(1|\u4e00)(\\s*\u53ea)?(\\s*\u9e21)?\\s*$"
         },
         {
           "name": "q35_08_rooster_medium_smoke",
@@ -334,7 +334,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(1|一)(\\s*只)?(\\s*鸡)?\\s*$"
+          "expectRegex": "^\\s*(1|\u4e00)(\\s*\u53ea)?(\\s*\u9e21)?\\s*$"
         },
         {
           "name": "q35_08_rooster_small_smoke",
@@ -343,7 +343,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(1|一)(\\s*只)?(\\s*鸡)?\\s*$"
+          "expectRegex": "^\\s*(1|\u4e00)(\\s*\u53ea)?(\\s*\u9e21)?\\s*$"
         },
         {
           "name": "q35_4_ocr_test_smoke",
@@ -370,7 +370,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(2|二|两)(\\s*只)?(\\s*(成鸟|鸟))?\\s*$"
+          "expectRegex": "^\\s*(2|\u4e8c|\u4e24)(\\s*\u53ea)?(\\s*(\u6210\u9e1f|\u9e1f))?\\s*$"
         },
         {
           "name": "q35_4_rooster_big_smoke",
@@ -379,7 +379,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(1|一)(\\s*只)?(\\s*鸡)?\\s*$"
+          "expectRegex": "^\\s*(1|\u4e00)(\\s*\u53ea)?(\\s*\u9e21)?\\s*$"
         },
         {
           "name": "q35_4_rooster_medium_smoke",
@@ -388,7 +388,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(1|一)(\\s*只)?(\\s*鸡)?\\s*$"
+          "expectRegex": "^\\s*(1|\u4e00)(\\s*\u53ea)?(\\s*\u9e21)?\\s*$"
         },
         {
           "name": "q35_4_rooster_small_smoke",
@@ -397,7 +397,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectRegex": "^\\s*(1|一)(\\s*只)?(\\s*鸡)?\\s*$"
+          "expectRegex": "^\\s*(1|\u4e00)(\\s*\u53ea)?(\\s*\u9e21)?\\s*$"
         },
         {
           "name": "q35_4_bnb_nf4_visiondense_ocr_smoke",
@@ -415,7 +415,7 @@
           "maxTokens": 24,
           "mode": "greedy",
           "expectNonEmpty": true,
-          "expectContainsAny": ["一只鸡", "1只鸡", "1只", "一只", "一", "1"]
+          "expectContainsAny": ["\u4e00\u53ea\u9e21", "1\u53ea\u9e21", "1\u53ea", "\u4e00\u53ea", "\u4e00", "1"]
         }
       ],
       "autotune": {

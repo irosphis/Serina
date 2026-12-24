@@ -1105,7 +1105,7 @@ void BoundedLogsAndIndependentInference() {
     options.limits.maxLogQueueBytes = 2048;
     Fixture fixture(options);
     Expect(fixture.client->ReadLog(0ms).status == InferenceReadStatus::Timeout, "Empty live log stream did not time out");
-    const std::string message = u8"层执行：开始 α\n";
+    const std::string message = u8"\u5c42\u6267\u884c\uff1a\u5f00\u59cb α\n";
     fixture.transport->ProcessedEvent(fixture.transport->Log(message));
     const auto first = fixture.client->ReadLog(0ms);
     Expect(first.status == InferenceReadStatus::Event && first.event->message == message && first.event->level == 2 &&

@@ -1,48 +1,50 @@
-# Project Serina 单卡实测
+# Single-card measurements
 
-2026-12-15，澳门时间。在本机 A770 上，默认用内置多词预测（MTP），生成目标设为 60 词元/秒，保留 8 个 CPU 专家线程，预填充分块和上下文均为 4,096。直接执行 `bash serina.sh chat`。已测过真实终端对话、退出重启与 JSON 输入。
+These CLI results were recorded on December 15, 2026, Macau time. The A770 ran built-in multi-token prediction (MTP) with eight CPU expert threads, a 4096-token context and 4096-token prefill chunks. The daily preset targeted 60 tokens/s. For the newer API measurements, see [NF4 service on the A770](Qwen4Exp_A770.md#serina-nf4-service-on-the-a770).
 
-## 连续生成
+## Sustained generation
 
-![A770 的温度和功耗随时间变化](balance.svg)
+![A770 board temperature and power over time](balance.svg)
 
-| 同样的 18 段中文 | 日常档 | 不限速对照 |
+| Same 18 Chinese replies | Daily preset | Uncapped |
 | --- | ---: | ---: |
-| 生成速度中位数 | **59.4 词元/秒** | 86.3 词元/秒 |
-| 首字等待中位数，已加载 | 994 ms | 988 ms |
-| GPU 平均功耗 | **132.4 W** | 161.2 W |
-| GPU 温度最高 | **70°C** | 73°C |
-| CPU 温度最高 | 44.9°C | 45.1°C |
-| GPU 计算引擎平均忙碌时间占比 | 68.4% | 92.5% |
-| 进程平均消耗的逻辑核数 | 1.70 | 2.27 |
-| 进程显存峰值 | 13.06 GiB | 13.06 GiB |
-| 全机最低可用内存 | 21.02 GiB | 21.06 GiB |
-| 聊天阶段耗时 | 134.9 秒 | 99.2 秒 |
-| 聊天阶段 GPU 耗电 | **4.96 Wh** | 4.44 Wh |
+| Median decode rate | **59.4 tokens/s** | 86.3 tokens/s |
+| Median time to first content after loading | 994 ms | 988 ms |
+| Mean board power | **132.4 W** | 161.2 W |
+| Peak GPU temperature | **70 °C** | 73 °C |
+| Peak CPU temperature | 44.9 °C | 45.1 °C |
+| Mean GPU compute engine utilization | 68.4% | 92.5% |
+| Mean logical CPU cores used | 1.70 | 2.27 |
+| Peak process VRAM | 13.06 GiB | 13.06 GiB |
+| Minimum available host RAM | 21.02 GiB | 21.06 GiB |
+| Chat duration | 134.9 s | 99.2 s |
+| GPU energy during chat | **4.96 Wh** | 4.44 Wh |
 
-日常档的 GPU 平均功耗低约 18%，峰值温度低 3°C。生成同样内容需要多约 36 秒，GPU 总耗电增加约 12%。选它是为了降低持续发热，同时保持流畅。两组各测一次，起始温度分别为 63°C 和 59°C，整个过程没有检测到热限频。测试持续约两分钟，无法据此预测长时间连续运行的最高温度。
+The daily preset reduced average power by about 18% and peak temperature by 3 °C. The same work took about 36 seconds longer, increasing total GPU energy by roughly 12%. The preset favors lower sustained heat. Each arm ran once, starting at 63 °C and 59 °C respectively. Neither showed thermal throttling. A two-minute test cannot predict peak temperature over hours.
 
-- **任务**。每组在同一个进程中先回答一次 42，再把 3 个中文科普题各做 6 次，每段清空历史并限制为 384 个词元。18 段均达到长度上限，两组的 19 条输出逐条相同。首字和速度中位数排除预热，速度采用 CLI 逐词回调统计。两次均为贪心解码，思考预算为 0。
-- **时间窗口**。约每 250 ms 采样一次。从首次聊天预填充样本到最后一个聊天样本，用 i915 能量计差值除以经过时间求平均功耗，包含短预热和输入处理，排除模型加载。图中以 1 秒为单位对功耗和温度取平均。原始记录分别位于 `.local/results/soak-balanced` 和 `.local/results/soak-mtp-release`。采样工具中 `chat` 小节只统计相邻两点都处于聊天阶段的区间，与整段首尾差分略有差异。
-- **加载和峰值**。日常档这次从启动到首次开始处理输入约 11.4 秒。加载期 GPU 采样功耗最高约 188 W，聊天阶段最高约 166 W。60 词元/秒是输出节奏目标，短时功耗仍然可以较高。加载期进程树 RSS 峰值约 19.9 GiB，包含可回收的文件映射，聊天阶段平均约 3.55 GiB。驱动分配的主存未必全部计入 RSS。长文检索另一次达到 13.43 GiB 显存。
-- **功耗口径**。这里只测了 GPU。CPU 封装能量计需要额外权限，未测整机插座功耗。最初 20 秒待机平均约 37.2 W。终端和 JSON 测试退出后，15 秒平均约 37.9 W，GPU 活动频率回落至 0 MHz。没有常驻模型进程。
-- **内存和交换**。Aila 将 6,598 个专家放在 GPU，其余 3,642 个专家分配约 5.52 GiB 主机内存，保留 PLE 文件映射。首轮 MTP 长测期间全机新增约 123 MiB 交换写出。对照试验在加载后用 `POSIX_FADV_DONTNEED` 提示系统释放第 12 至 15 号分片的文件缓存，随后把同一动作纳入 [NF4 分片缓存管理](../src/memory/Qwen4ExpShardCache.hpp)。这四个分片仅含已经复制到专家内存池的权重。两组长测的聊天阶段采样均没有新增交换写出。全部实验结束后系统仍有约 1.47 GiB 交换空间已用，可用内存约 28.34 GiB。未改全局交换策略或清理全机缓存。
+### Method
 
-## 参数筛选
+- Each process warmed up with an answer of 42, then answered three Chinese science prompts six times each. The history was cleared between replies. All 18 replies reached the 384-token cap. All 19 outputs matched between arms. Both used greedy decoding with zero thinking budget. Medians exclude warmup and use per-token CLI callbacks. The current English speed prompts form a different workload.
+- Sampling ran about every 250 ms. Average board power uses the i915 energy difference between the first prefill sample and the last chat sample, including short warmup and input processing but excluding model load. The chart shows one-second averages. The sampler's `chat` section includes only adjacent samples both marked as chat, so its numbers may differ slightly. Local records are in `.local/results/soak-balanced` and `.local/results/soak-mtp-release`.
+- The daily run took about 11.4 seconds to reach the first prefill. GPU samples peaked around 188 W during loading and 166 W during chat. Process tree RSS peaked at 19.9 GiB during loading, including reclaimable mappings, and averaged 3.55 GiB during chat. Driver memory can be outside RSS. A separate retrieval test reached 13.43 GiB VRAM.
+- Only the board energy counter was accessible. The first 20 idle seconds averaged 37.2 W. After the CLI and JSON checks exited, a 15-second sample averaged 37.9 W with the GPU activity clock at 0 MHz. No model process remained.
+- Aila placed 6,598 experts on the GPU and 3,642 in about 5.52 GiB of host RAM, keeping PLE file-backed. An initial MTP soak saw about 123 MiB of system swap writes. A follow-up used `POSIX_FADV_DONTNEED` to release cached pages from shards 12 through 15 after their expert weights had been copied. The [NF4 shard cache](../src/memory/Qwen4ExpShardCache.hpp) now implements this hint. Neither measured chat phase saw additional swap writes. After testing, swap usage was 1.47 GiB and available RAM was 28.34 GiB. Global swap policy and system caches were left alone.
 
-| 实验 | 结果 | 选择 |
+## Parameter selection
+
+| Experiment | Result | Choice for this CLI |
 | --- | --- | --- |
-| 4、8、12 个 CPU 专家线程 | 合成生成速度为 72.27、74.62、74.39 词元/秒，平均用到 2.4、3.8、5.2 个逻辑核 | 8 线程 |
-| 2,048 与 4,096 分块 | 常规模式检索同一篇 2,235 词元长文，首字从 2,883 ms 降到 1,457 ms | 4,096 分块 |
-| 内置 MTP 与 DFlash 2 | 不限速、4,096 分块、3 段中文，生成中位数分别为 83.3 和 72.9 词元/秒。聊天阶段采样平均 154.2 和 166.3 W | 保留 MTP，DFlash 2 可选 |
-| 关闭视觉编码器 | MTP 生成中位数 85.1 词元/秒，优势小，未测图片质量 | 保持上游默认加载 |
-| 关闭前缀缓存 | 短追问首字从 969 ms 增到 1,066 ms | 保留缓存 |
+| 4, 8, 12 expert threads | 72.27, 74.62, 74.39 tokens/s using 2.4, 3.8, 5.2 logical cores | 8 threads |
+| 2048 vs 4096 rows | First content for the same 2,235-token document fell from 2,883 ms to 1,457 ms | 4096 rows |
+| MTP vs DFlash 2 | On three uncapped Chinese prompts at 4096 rows, medians were 83.3 and 72.9 tokens/s. Mean board power was 154.2 and 166.3 W. | MTP, with optional DFlash 2 |
+| Vision encoder disabled | MTP median of 85.1 tokens/s, small gain, no image evaluation | Keep the encoder |
+| Prefix cache disabled | Short follow-up latency rose from 969 to 1,066 ms | Keep caching |
 
-线程对照使用 2,048 分块、常规贪心解码，预热一次后测三轮 512 输入词元和 128 输出词元。8 线程提示处理速度 622.39 词元/秒。不同提示长度、上下文和输出内容会影响速度。以上数据来自单卡本机。双卡方案见[容量规划](dual-arc.md)。
+The thread comparison used 2048-token chunks, ordinary greedy decoding, one warmup, and three trials of 512 prompt and 128 output tokens. Eight threads achieved 622.39 prefill tokens/s. Results vary with input length, context, and output content. See [dual-card capacity planning](dual-arc.md).
 
-## 版本和验证
+## Versions and checks
 
-- NixOS 26.05，Linux 7.2.6，i915，Intel Arc A770 16 GB，Ryzen 9 9955HX，30.5 GiB 内存。项目提供 IntelLLVM 2026.2.1 与 Intel Compute Runtime 26.18.38308.1。主机图形驱动、功率限制、风扇设置和网络配置未改动。
-- [Aila 0.4.1](https://github.com/Blackwood416/Aila/tree/44cf888340df65832e9c27577a6aa3eb88e4c4dd) 加项目补丁，搭配 [Aurex](https://github.com/Blackwood416/Aurex/tree/2bf313bc19fcb9e22e2b7b07d41be8272e456a5c)。聊天、NF4 线性层、Qwen4 GPU 算子三组测试通过。额外的主机到显卡带宽探针测得锁页内存中位数 7.69 GB/s，随后在可选的大页分配环节失败。当前使用默认 SYCL 主机内存，没有启用预留大页。
-- [Blackwood416/Qwen4-35B-A3B-BNB-NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) 修订 `0bec574add582665cf9178a23bf3840136a170ad`，44 个文件共 33.68 GB。与 [Linux A770 贡献者](https://github.com/Blackwood416/Aila/pull/10) 使用同款模型和量化格式，未能核实对方文件的哈希。额外的 [DFlash 2 辅助模型](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) 约 790 MB。两套文件均经 SHA-256 校验。
-- 算术题回答 42 和 63。提取任务回答“周六，北厅”，追问原定时间回答“周三”，长文检索回答 `KJ-7826`。最终运行真实终端问答并用 `/quit` 正常退出，JSON 单次调用正确回答 72。这里只验证这些具体输入，没有评测其他领域的模型质量。
+- NixOS 26.05, Linux 7.2.6, i915, Arc A770 16 GB, Ryzen 9 9955HX, 30.5 GiB RAM, IntelLLVM 2026.2.1 and Intel Compute Runtime 26.18.38308.1. Host drivers, power limits, fan controls, and network settings were unchanged.
+- [Aila 0.4.1](https://github.com/Blackwood416/Aila/tree/44cf888340df65832e9c27577a6aa3eb88e4c4dd) with local patches and [Aurex](https://github.com/Blackwood416/Aurex/tree/2bf313bc19fcb9e22e2b7b07d41be8272e456a5c). Chat, NF4 linear, and Qwen4 kernel tests passed. A separate pinned-memory transfer probe measured a median 7.69 GB/s, then failed at optional huge-page allocation. Serina uses standard SYCL host allocations.
+- [Qwen4-35B-A3B BNB NF4](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) revision `0bec574add582665cf9178a23bf3840136a170ad`, 44 files totaling 33.68 GB. The [Linux contributor](https://github.com/Blackwood416/Aila/pull/10) used the same model and format, though the file hashes could not be compared. Both the target and the 790 MB [DFlash 2 draft](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) passed local SHA-256 verification.
+- Checks returned 42 and 63 for arithmetic, Saturday and North Hall for extraction, Wednesday for the original day, and `KJ-7826` for retrieval. Interactive chat exited cleanly with `/quit`, restarting worked, and a one-shot JSON request returned 72. These checks cover the specified inputs only.

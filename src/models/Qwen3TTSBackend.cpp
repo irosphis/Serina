@@ -452,14 +452,13 @@ bool Qwen3TTSBackend::truncate_kv_cache(int new_len) {
     return false;
 }
 
-// 我们继承 IModelBackend 必须实现的 forward
-// 此 forward 实现 Talker 的单步前向以匹配已有的推理流调试。
+// The IModelBackend entry point runs a single Talker step for debugging.
 Tensor& Qwen3TTSBackend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
     throw std::runtime_error("Qwen3TTSBackend::forward is not used. Call synthesize_codes instead.");
 }
 
 // ============================================================
-// Qwen3-TTS 专有的自回归合成核心 (synthesize_codes)
+// Autoregressive Qwen3-TTS code synthesis
 // ============================================================
 bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                                        const std::vector<int>& text_tokens,
@@ -494,30 +493,28 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     int FF_pred = predictor_cfg_.intermediate_size;
 
     // ------------------------------------------------------------------------
-    // 1. Prefill 阶段: 文本投影与前置计算
+    // 1. Text projection and prefill
     // ------------------------------------------------------------------------
     auto t_total_start = std::chrono::high_resolution_clock::now();
     auto t_prefill_start = t_total_start;
     reset();
 
-    // 正文提取：找到 <|im_end|> (151645) 的位置作为正文结束边界
-    // BPE tokenizer 可能将 <|im_end|> 与相邻字符合并，不能用固定 L-5 计算
-    // 前 3 个 tokens 是 role 前缀：`<|im_start|>assistant\n`
+    // Find the final <|im_end|> token (151645) instead of assuming a fixed suffix length.
+    // BPE can change the number of tokens next to the marker.
+    // The first three tokens encode the role prefix <|im_start|>assistant\n.
     int text_body_start = 3;
     int text_body_end = L; // default: all remaining tokens
-    // 从后往前查找 <|im_end|> token (151645)
     for (int i = L - 1; i >= text_body_start; --i) {
         if (text_tokens[i] == 151645) { // <|im_end|>
             text_body_end = i;
             break;
         }
     }
-    // 如果没找到 <|im_end|>，可能是 BPE 把 "<|im_end|>" 拆开了
-    // 回退到查找 <|im_start|> (151644) 作为边界（正文之后的第一个 im_start）
+    // If BPE split the end marker, stop at the next <|im_start|> (151644).
     if (text_body_end == L) {
         for (int i = text_body_start + 1; i < L; ++i) {
             if (text_tokens[i] == 151644) { // <|im_start|>
-                text_body_end = i; // 正文在 im_start 之前结束
+                text_body_end = i;
                 break;
             }
         }
@@ -525,9 +522,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
     bool is_icl = (clone_prompt != nullptr && clone_prompt->is_icl());
 
-    // 构造送入 text_projection 的 token 序列：
-    // 非 ICL: text_tokens 原样投影
-    // ICL: 官方标准为 torch.cat([ref_id, text_id])，其中 ref_id 包含完整的 <|im_start|>assistant\n ... <|im_end|>\n
+    // Project the original text tokens unless in-context learning (ICL) is active.
+    // For ICL, concatenate the full reference sequence and target text.
+    // The reference includes the assistant role prefix and the end marker.
     std::vector<int> tokens_to_project;
     int icl_ref_tokens_count = 0;
     if (is_icl) {
@@ -540,7 +537,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
     int proj_L = static_cast<int>(tokens_to_project.size());
 
-    // 临时分配用于文本投影的 GPU 张量
+    // Temporary device tensors for text projection
     Tensor text_ids_dev = Tensor::allocate(ctx, {proj_L}, aila::DType::s32);
     ctx.memcpy_h2d(text_ids_dev.data(), tokens_to_project.data(), proj_L * sizeof(int));
 
@@ -548,7 +545,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     ops::embedding_lookup(ctx, *talker_text_embed_weight_, text_ids_dev.data_as<int>(), proj_L, text_emb, 2048);
     print_gpu_tensor(ctx, "text_emb[0, 0, :5]", text_emb, 0);
 
-    // 对 text_emb 过 ResizeMLP (text_projection)
+    // Apply the text projection MLP.
     Tensor fc1_out = Tensor::allocate(ctx, {proj_L, 2048});
     talker_text_proj_fc1_.forward_bias(ctx, text_emb, *talker_text_proj_fc1_bias_, fc1_out, proj_L);
     print_gpu_tensor(ctx, "fc1_out[0, 0, :5]", fc1_out, 0);
@@ -651,7 +648,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     int pad_bos_idx = 3 + codec_prefill_count + has_spk; // 8
     int icl_start_idx = pad_bos_idx + 1; // 9
 
-    // Prefill 长度与布局变量
+    // Prefill lengths and layout
     int prefill_len = 0;
     int first_text_idx = 0;
     int N_text = proj_L;
@@ -678,10 +675,10 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             dst += instruct_offset * H_talker; // advance dst to write main prefill after instruct
         }
 
-        // 1. 前 3 帧：role 前缀投影 (<|im_start|>assistant\n)
+        // 1. Frames 0–2 hold the projected role prefix.
         ctx.queue().memcpy(dst, precomputed_role_embed_.data_as<bf16>(), 3 * H_talker * sizeof(bf16)).wait();
 
-        // 2. codec_prefill tokens + tts_pad_embed (帧 3..6)
+        // 2. Combine codec prefill tokens with tts_pad_embed in frames 3–6.
         Tensor codec_ids_dev = Tensor::allocate(ctx, {codec_prefill_count}, aila::DType::s32);
         ctx.memcpy_h2d(codec_ids_dev.data(), codec_prefill_ids.data(), codec_prefill_count * sizeof(int));
         Tensor codec_embs = Tensor::allocate(ctx, {codec_prefill_count, H_talker});
@@ -696,7 +693,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         }
         ctx.queue().wait();
 
-        // 3. Speaker slot (if present) — 帧 7
+        // 3. Frame 7 holds the optional speaker embedding.
         if (has_spk) {
             if (tts_model_type_ == Qwen3TTSModelType::Base) {
                 // Base: ECAPA-TDNN speaker embedding
@@ -715,17 +712,17 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ctx.queue().wait();
         }
 
-        // 4. codec_pad + tts_bos_embed — 帧 8
+        // 4. Combine codec_pad with tts_bos_embed in frame 8.
         add_bf16_vec(ctx, embed_codec_pad.data_as<bf16>(), p_bos, dst + pad_bos_idx * H_talker, H_talker);
         ctx.queue().wait();
 
         if (!is_icl) {
-            // 5. 非 ICL 最后一帧 (帧 9): 首个正文 token + codec_bos
+            // 5. Without ICL, frame 9 combines the first text token with codec_bos.
             if (proj_L > 0) {
                 add_bf16_vec(ctx, projected_text.data_as<bf16>(), embed_codec_bos.data_as<bf16>(),
                              dst + first_text_idx * H_talker, H_talker);
             } else {
-                // 无正文 token 的退化情况：用 tts_eos_embed + codec_bos
+                // Use tts_eos_embed with codec_bos for an empty body.
                 add_bf16_vec(ctx, tts_eos_embed.data_as<bf16>(), embed_codec_bos.data_as<bf16>(),
                              dst + first_text_idx * H_talker, H_talker);
             }
@@ -733,30 +730,30 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         }
     }
 
-    // trailing_text_hidden 初始化
+    // Initialize trailing_text_hidden.
     int trailing_len = 0;
     std::vector<bf16> trailing_text_hidden;
 
     if (is_icl) {
         // ==========================================
-        // ICL 模式组装：
-        // 1) text_embed: tokens_to_project 对应 ref+target，再加上 tts_eos_embed
-        //    总长度 T1 = proj_L + 1
-        // 2) codec_embed: 长度 T2 = 1 + R_frames
+        // Assemble the ICL inputs.
+        // 1) Append tts_eos_embed to the projected reference and target text.
+        // The resulting length is T1 = proj_L + 1.
+        // 2) The codec sequence has length T2 = 1 + R_frames.
         //    t = 0: embed_codec_bos
         //    t = 1..R: talker_codec_embed(cb0) + sum_{c=1..15} predictor_embed_weights_[c-1](cb_c)
-        // 3) icl_input_embed (长度 T2):
-        //    前 min(T1, T2) 帧: text_embed[t] + codec_embed[t]
-        //    若 T1 < T2，多余帧: tts_pad_embed + codec_embed[t]
+        // 3) Combine the two streams for T2 frames.
+        // Add text and codec embeddings for the first min(T1, T2) frames.
+        // If T1 < T2, pair the remaining codec frames with tts_pad_embed.
         // 4) trailing_text_hidden:
-        //    若 T1 > T2，长度 T1 - T2: text_embed[T2 .. T1 - 1]
+        // If T1 > T2, keep text_embed[T2 .. T1 - 1] for decoding.
         // ==========================================
         int N_text = proj_L;
         int T1 = N_text + 1; // +1 for tts_eos_embed
         AILA_LOG_INFO("[TTS-ICL] ref_tokens=%d, target_tokens=%zu, T1=%d, R_frames=%d, T2=%d",
                       icl_ref_tokens_count, text_tokens.size(), T1, R_frames, T2_frames);
 
-        // 获取 text_embed 的 CPU 视图
+        // Get a host view of text_embed.
         std::vector<bf16> text_embed_cpu(T1 * H_talker);
         {
             bf16* all_proj = projected_text.data_as<bf16>();
@@ -766,13 +763,13 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             std::memcpy(text_embed_cpu.data() + N_text * H_talker, eos_cpu.data(), H_talker * sizeof(bf16));
         }
 
-        // 构建 codec_embed (T2 x H_talker)
+        // Build codec_embed with shape [T2, H_talker].
         Tensor codec_embed_full = Tensor::allocate(ctx, {T2_frames, H_talker});
         {
             // t = 0: embed_codec_bos
             ctx.queue().memcpy(codec_embed_full.data_as<bf16>(), embed_codec_bos.data(), H_talker * sizeof(bf16)).wait();
 
-            // t = 1..R: 逐帧提取 codebooks
+            // Read the codebooks for reference frames 1 through R.
             const auto& ref_codes_vec = clone_prompt->reference_codes.codes;
             Tensor frame_tokens_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
             Tensor single_emb = Tensor::allocate(ctx, {1, H_talker});
@@ -796,10 +793,8 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             }
         }
 
-        // 组装 icl_input_embed 写入 prefill_embeds 的 [icl_start_idx .. icl_start_idx + T2_frames - 1]
-        // 官方标准 (non_streaming_mode=False):
-        // 若 T1 <= T2: text_embed 补齐 tts_pad_embed 后与 codec_embed 相加 (T2 帧)
-        // 若 T1 > T2: 前 T2 帧相加，剩余 T1 - T2 帧作为 trailing_text_hidden
+        // Write the combined frames to prefill_embeds starting at icl_start_idx.
+        // Match non_streaming_mode=False by padding or saving excess text as needed.
         {
             bf16* dst_prefill = prefill_embeds.data_as<bf16>() + (instruct_offset + icl_start_idx) * H_talker;
             bf16* c_embed = codec_embed_full.data_as<bf16>();
@@ -834,7 +829,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         AILA_LOG_INFO("[TTS-ICL] total_prefill_len=%d (prefix=%d, T1=%d, T2=%d), trailing_len=%d",
                       total_prefill_len, icl_start_idx, T1, T2_frames, trailing_len);
     } else {
-        // 非 ICL 模式：构建 trailing_text_hidden
+        // Build trailing_text_hidden without ICL.
         if (proj_L > 1) {
             trailing_len = proj_L; // proj_L - 1 text tokens + 1 eos token
             trailing_text_hidden.resize(trailing_len * H_talker);
@@ -856,15 +851,15 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     auto t_talker_setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_prefill_start).count();
     if (tts_profile) AILA_LOG_INFO("[TTS-Profile]   Text+embed construction: %.1f ms", t_talker_setup_ms);
 
-    // 运行 Talker Prefill
+    // Run the Talker prefill.
     auto t_talker_fwd_start = std::chrono::high_resolution_clock::now();
     ensure_talker_runtime_buffers(ctx, total_prefill_len);
     ensure_talker_prefill_scores(ctx, total_prefill_len);
 
-    // 拷贝 prefill_embeds 到 t_buf_.hidden
+    // Copy prefill_embeds into t_buf_.hidden.
     ctx.queue().memcpy(t_buf_.hidden.data(), prefill_embeds.data(), total_prefill_len * H_talker * sizeof(bf16)).wait();
 
-    // 初始归一化
+    // Initial normalization
     ops::rms_norm(ctx, t_buf_.hidden, *talker_layers_[0].input_ln_weight,
                   talker_cfg_.rms_norm_eps, t_buf_.normed, total_prefill_len, H_talker);
 
@@ -953,7 +948,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
     suppress_special_tokens(t_buf_.logits);
 
-    // 采样得到首码 (codebook 0)
+    // Sample the first code from codebook 0.
     int first_token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, gen_config, {});
     talker_kv_cache_.advance(total_prefill_len);
     current_talker_len_ = total_prefill_len;
@@ -973,7 +968,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     generated_cb0_tokens.reserve(tts_gen.max_new_tokens);
 
     // ------------------------------------------------------------------------
-    // 2. 自回归 Decode 循环
+    // 2. Autoregressive decoding
     // ------------------------------------------------------------------------
     auto t_decode_start = std::chrono::high_resolution_clock::now();
     double t_prefill_ms = std::chrono::duration<double, std::milli>(t_decode_start - t_prefill_start).count();
@@ -988,7 +983,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
     Tensor past_hidden_talker = Tensor::allocate(ctx, {1, H_talker});
     ctx.queue().memcpy(past_hidden_talker.data(), final_normed.data(), H_talker * sizeof(bf16)).wait();
-    // 临时张量用于拼接 Code Predictor 的输入
+    // Scratch tensor for the concatenated predictor input
     Tensor pred_input = Tensor::allocate(ctx, {2, H_talker});
 
     int max_tokens = tts_gen.max_new_tokens;
@@ -999,17 +994,17 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             break;
         }
 
-        // 收集这帧 codebook 0
+        // Store codebook 0 for this frame.
         std::vector<int> frame_codes(16, 0);
         frame_codes[0] = token;
 
-        // 获取首码 embedding
+        // Look up the first code embedding.
         Tensor first_code_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
         ctx.memcpy_h2d(first_code_dev.data(), &token, sizeof(int));
         Tensor last_id_hidden = Tensor::allocate(ctx, {1, H_talker});
         ops::embedding_lookup(ctx, *talker_codec_embed_weight_, first_code_dev.data_as<int>(), 1, last_id_hidden, H_talker);
 
-        // 拼接 past_hidden_talker 与 last_id_hidden -> pred_input [2, H_talker]
+        // Concatenate past_hidden_talker and last_id_hidden into pred_input [2, H_talker].
         {
             bf16* dst = pred_input.data_as<bf16>();
             bf16* src_past = past_hidden_talker.data_as<bf16>();
@@ -1018,7 +1013,6 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ctx.queue().memcpy(dst + H_talker, src_last, H_talker * sizeof(bf16)).wait();
         }
 
-        // 输入到 Code Predictor
         if (has_predictor_projection_) {
             predictor_projection_linear_.forward_bias(ctx, pred_input, *predictor_projection_bias_, p_buf_.pred_input_proj, 2);
         } else {
@@ -1026,7 +1020,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         }
 
         // ==========================================
-        // 运行 Code Predictor 自回归生成其余 15 个 codes
+        // Generate the other 15 codes autoregressively.
         // ==========================================
         predictor_kv_cache_.reset();
 
@@ -1153,59 +1147,58 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             predictor_kv_cache_.advance(1);
         }
 
-        // 保存这帧的 16 个 codes
+        // Save all 16 codes for this frame.
         for (int c : frame_codes) {
             out_codes.push_back(static_cast<int32_t>(c));
         }
         out_n_frames++;
 
         // ==========================================
-        // 运行 Talker Decode (seq_len = 1) 并生成下一个首码
+        // Decode one Talker step and generate the next frame's first code.
         // ==========================================
         
-        // 查找 16 个 codes 的 embeddings
+        // Look up all 16 code embeddings.
         Tensor frame_tokens_dev = Tensor::allocate(ctx, {16}, aila::DType::s32);
         ctx.memcpy_h2d(frame_tokens_dev.data(), frame_codes.data(), 16 * sizeof(int));
 
         Tensor sum_emb = Tensor::allocate(ctx, {1, H_talker});
         
-        // 临时分配用于计算和
+        // Allocate a temporary accumulator.
         Tensor single_emb = Tensor::allocate(ctx, {1, H_talker});
 
-        // 查找 codebook 0
+        // Look up codebook 0.
         int c0 = frame_codes[0];
         Tensor c0_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
         ctx.memcpy_h2d(c0_dev.data(), &c0, sizeof(int));
         ops::embedding_lookup(ctx, *talker_codec_embed_weight_, c0_dev.data_as<int>(), 1, sum_emb, H_talker);
 
-        // 查找 predictor 对应的 15 个 embeddings 并累加
+        // Add the 15 predictor embeddings.
         for (int i = 0; i < 15; i++) {
             int ci = frame_codes[i + 1];
             Tensor ci_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
             ctx.memcpy_h2d(ci_dev.data(), &ci, sizeof(int));
             ops::embedding_lookup(ctx, *predictor_embed_weights_[i], ci_dev.data_as<int>(), 1, single_emb, H_talker);
             
-            // 累加：sum_emb += single_emb
             add_bf16_vec(ctx, sum_emb.data_as<bf16>(), single_emb.data_as<bf16>(), sum_emb.data_as<bf16>(), H_talker);
             ctx.queue().wait();
         }
 
-        // 加上 trailing_text_hidden[gen_step] 或 tts_pad_embed（对齐 ggml）
+        // Add the trailing text state or tts_pad_embed to match ggml.
         Tensor add_vec = Tensor::allocate(ctx, {1, H_talker});
         if (gen_step < trailing_len) {
-            // 使用预计算的 trailing text hidden state（正文 token 的 ResizeMLP 投影）
+            // Use the precomputed projection of the next text token.
             ctx.queue().memcpy(add_vec.data(),
                 trailing_text_hidden.data() + gen_step * H_talker,
                 H_talker * sizeof(bf16)).wait();
         } else {
-            // 超出 trailing text 长度后回落到 tts_pad_embed
+            // Pad after the text sequence ends.
             ctx.queue().memcpy(add_vec.data(), tts_pad_embed.data(), H_talker * sizeof(bf16)).wait();
         }
 
         add_bf16_vec(ctx, sum_emb.data_as<bf16>(), add_vec.data_as<bf16>(), sum_emb.data_as<bf16>(), H_talker);
         ctx.queue().wait();
 
-        // 运行 Talker Decode Step (seq_len = 1)
+        // Decode one Talker token.
         Tensor step_normed_talker = Tensor::allocate(ctx, {1, H_talker});
         ops::rms_norm(ctx, sum_emb, *talker_layers_[0].input_ln_weight,
                       talker_cfg_.rms_norm_eps, step_normed_talker, 1, H_talker);
@@ -1247,11 +1240,11 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
             ops::fused_add_rms_norm(ctx, sum_emb, t_buf_.attn_out, *next_input_ln, talker_cfg_.rms_norm_eps, step_normed_talker, 1, H_talker);
         }
 
-        // 预测下一个首码
+        // Predict the next initial code.
         Tensor final_normed_talker = Tensor::allocate(ctx, {1, H_talker});
         ops::rms_norm(ctx, sum_emb, *talker_final_norm_weight_, talker_cfg_.rms_norm_eps, final_normed_talker, 1, H_talker);
 
-        // 保存新的 past_hidden_talker (保存归一化后的值以对齐 Python)
+        // Save the normalized Talker state to match the Python reference.
         ctx.queue().memcpy(past_hidden_talker.data(), final_normed_talker.data(), H_talker * sizeof(bf16)).wait();
 
         talker_codec_head_.forward(ctx, final_normed_talker, t_buf_.logits, 1);
@@ -1357,7 +1350,7 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         return false;
     }
 
-    // VQ Codebooks GPU 归一化辅助函数，计算完毕后直接生成归一化后的 bf16 权重并替换原 f32 权重
+    // Normalize VQ codebooks on the GPU and replace the FP32 weights with BF16.
     auto normalize_codebook_gpu = [&](const std::string& emb_name, Tensor& cluster_usage) {
         Tensor& embed_sum = mimi_weights_.get(emb_name);
         bool emb_is_f32 = (embed_sum.dtype() == aila::DType::f32);
@@ -1369,7 +1362,7 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         int64_t codebook_size = embed_sum.shape(0);
         int64_t codebook_dim = embed_sum.shape(1);
 
-        // 分配一个新 bf16 Tensor
+        // Allocate BF16 output storage.
         Tensor norm_emb_bf16 = Tensor::allocate(ctx, embed_sum.shape(), aila::DType::bf16);
         bf16* dst_ptr = norm_emb_bf16.data_as<bf16>();
 
@@ -1395,11 +1388,11 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         });
         ctx.queue().wait();
 
-        // 替换为转换后的 bf16
+        // Install the converted weights.
         mimi_weights_.replace(emb_name, std::move(norm_emb_bf16));
     };
 
-    // 1. 归一化 first codebook
+    // 1. Normalize the first codebook.
     if (mimi_weights_.has("decoder.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum") &&
         mimi_weights_.has("decoder.quantizer.rvq_first.vq.layers.0._codebook.cluster_usage")) {
         Tensor& usage = mimi_weights_.get("decoder.quantizer.rvq_first.vq.layers.0._codebook.cluster_usage");
@@ -1409,7 +1402,7 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         return false;
     }
 
-    // 2. 归一化 rest codebooks
+    // 2. Normalize the remaining codebooks.
     for (int c = 0; c < 15; ++c) {
         std::string emb_name = "decoder.quantizer.rvq_rest.vq.layers." + std::to_string(c) + "._codebook.embedding_sum";
         std::string usage_name = "decoder.quantizer.rvq_rest.vq.layers." + std::to_string(c) + "._codebook.cluster_usage";
@@ -1422,11 +1415,11 @@ bool Qwen3TTSBackend::load_mimi_vocoder(Context& ctx, const std::string& model_d
         }
     }
 
-    // 3. 将除了 cluster_usage 之外的所有其它 f32 权重转换成 bf16
+    // 3. Convert the remaining FP32 weights to BF16 except cluster_usage.
     AILA_LOG_INFO("[MimiLoader] Converting non-codebook f32 weights to bf16 on GPU...");
     std::vector<std::string> mimi_tensor_names = mimi_weights_.names();
     for (const auto& name : mimi_tensor_names) {
-        // cluster_usage 字段不参与网络前向，跳过不转换
+        // The forward pass does not read cluster_usage.
         if (name.find("_codebook.cluster_usage") != std::string::npos) {
             continue;
         }
@@ -1565,7 +1558,7 @@ bool Qwen3TTSBackend::mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_
         aila::env::read_flag("AILA_TTS_MIMI_DECODER_FUSED_CONV2_RESIDUAL", true);
     auto t_conv_start = std::chrono::high_resolution_clock::now();
 
-    // 辅助 layer scale 核函数
+    // Layer scaling kernel
     auto apply_layer_scale_gpu = [&](Tensor& x, Tensor& scale, int length, int channels) {
         auto* x_ptr = x.data_as<bf16>();
         auto* scale_ptr = scale.data_as<bf16>();
@@ -1581,7 +1574,7 @@ bool Qwen3TTSBackend::mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_
     };
 
     // ==========================================
-    // 4. 两层 ConvNeXt 上采样 (总共上采样 4 倍)
+    // 4. Two ConvNeXt stages upsample by a total factor of four.
     // ==========================================
     auto t_upsample_start = std::chrono::high_resolution_clock::now();
     Tensor upsample_in = Tensor::allocate(ctx, {n_frames, 1024});
@@ -1592,7 +1585,7 @@ bool Qwen3TTSBackend::mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_
     for (int i = 0; i < 2; ++i) {
         std::string up_prefix = "decoder.upsample." + std::to_string(i) + ".";
 
-        // 转置卷积上采样 2 倍: kernel_size=2, stride=2, output_channels=1024
+        // Double the length with a transposed convolution (kernel 2, stride 2, 1024 output channels).
         Tensor conv_t_out = Tensor::allocate(ctx, {2 * L, 1024});
         Tensor& conv_w = mimi_weights_.get(up_prefix + "0.conv.weight");
         Tensor& conv_b = mimi_weights_.get(up_prefix + "0.conv.bias");
@@ -1651,10 +1644,10 @@ bool Qwen3TTSBackend::mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_
     if (tts_profile) AILA_LOG_INFO("[TTS-Profile]   ConvNeXt upsample (2 layers): %.1f ms", t_upsample_ms);
 
     // ==========================================
-    // 5. Decoder Blocks (4 Blocks, 总共上采样 480 倍)
+    // 5. Four decoder blocks upsample by a total factor of 480.
     // ==========================================
     auto t_decoder_start = std::chrono::high_resolution_clock::now();
-    // 先通过 dec0 一维卷积 [7, 1024, 1536]
+    // Apply the dec0 one-dimensional convolution [7, 1024, 1536].
     Tensor dec0_out = Tensor::allocate(ctx, {L, 1536});
     Tensor& dec0_w = mimi_weights_.get("decoder.decoder.0.conv.weight");
     Tensor& dec0_b = mimi_weights_.get("decoder.decoder.0.conv.bias");
@@ -1755,23 +1748,23 @@ bool Qwen3TTSBackend::mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_
     if (tts_profile) AILA_LOG_INFO("[TTS-Profile]   Decoder blocks (4 layers): %.1f ms", t_decoder_ms);
 
     // ==========================================
-    // 6. 最终 SnakeBeta 和映射 (channels=3 -> 1)
+    // 6. Final SnakeBeta activation and output projection
     // ==========================================
     auto t_final_start = std::chrono::high_resolution_clock::now();
-    // 最终 SnakeBeta (输入维度是最后的 out_dims[3] 即 96)
+    // The last SnakeBeta input has 96 channels.
     Tensor& dec5_a = mimi_weights_.get("decoder.decoder.5.alpha");
     Tensor& dec5_b = mimi_weights_.get("decoder.decoder.5.beta");
     ops::snake_beta(ctx, dec_in, dec5_a, dec5_b, dec_in, L * 96, 96, L);
     ctx.synchronize();
 
-    // dec6一维卷积 [7, 96, 1]
+    // Apply the dec6 one-dimensional convolution [7, 96, 1].
     Tensor dec6_out = Tensor::allocate(ctx, {L, 1});
     Tensor& dec6_w = mimi_weights_.get("decoder.decoder.6.conv.weight");
     Tensor& dec6_b = mimi_weights_.get("decoder.decoder.6.conv.bias");
     ops::causal_conv1d(ctx, dec_in, dec6_w, dec6_b, dec6_out, 1, 96, 1, L, 7, 1);
     ctx.synchronize();
 
-    // tanh 修正为 clamp 激活并拷贝到 Host
+    // Clamp the output and copy it to the host.
     out_samples.resize(L);
     float* host_ptr = out_samples.data();
     auto* dev_ptr = dec6_out.data_as<bf16>();
@@ -1900,13 +1893,13 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
 
     auto t_mimi_start = std::chrono::high_resolution_clock::now();
 
-    // 0. 将 codes 复制 to GPU 设备端
+    // 0. Copy the codes to the GPU.
     Tensor codes_dev = Tensor::allocate(ctx, {n_frames, 16}, aila::DType::s32);
     ctx.memcpy_h2d(codes_dev.data(), codes.data(), n_frames * 16 * sizeof(int32_t));
 
 
     // ==========================================
-    // 1. VQ 解量化查表与投影
+    // 1. Look up and project the VQ embeddings.
     // ==========================================
     auto t_vq_start = std::chrono::high_resolution_clock::now();
     Tensor temp_first = Tensor::allocate(ctx, {n_frames, 256});
@@ -1927,7 +1920,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
     }
 
 
-    // 线性投影 MatMul (把 [512, 256, 1] 形状的权重 reshape 成 2D 的 [512, 256])
+    // Reshape [512, 256, 1] to [512, 256] for matrix multiplication.
     Tensor first_proj_w = mimi_weights_.get("decoder.quantizer.rvq_first.output_proj.weight").reshape_view({512, 256});
     Tensor rest_proj_w = mimi_weights_.get("decoder.quantizer.rvq_rest.output_proj.weight").reshape_view({512, 256});
 
@@ -1942,7 +1935,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
     rest_proj.forward(ctx, temp_rest, proj_rest, n_frames);
 
 
-    // 向量相加得到 latent
+    // Add the projected vectors to form the latent representation.
     Tensor latent = Tensor::allocate(ctx, {n_frames, 512});
     ops::copy_tensor(ctx, proj_first, latent, n_frames * 512);
     ops::residual_add(ctx, latent, proj_rest, n_frames * 512);
@@ -1951,7 +1944,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
     if (tts_profile) AILA_LOG_INFO("[TTS-Profile]   VQ lookup+proj: %.1f ms", t_vq_ms);
 
     // ==========================================
-    // 2. Pre-conv 卷积 [3, 512, 1024]
+    // 2. Input convolution [3, 512, 1024]
     // ==========================================
     auto t_preconv_start = std::chrono::high_resolution_clock::now();
     Tensor pre_conv_out = Tensor::allocate(ctx, {n_frames, 1024});
@@ -1974,7 +1967,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
     pre_tfm_in_proj.forward_bias(ctx, pre_conv_out, pre_tfm_in_proj_b, pre_tfm_in, n_frames);
 
 
-    // 辅助 layer scale 核函数
+    // Layer scaling kernel
     auto apply_layer_scale_gpu = [&](Tensor& x, Tensor& scale, int length, int channels) {
         auto* x_ptr = x.data_as<bf16>();
         auto* scale_ptr = scale.data_as<bf16>();
@@ -2006,7 +1999,7 @@ bool Qwen3TTSBackend::decode_mimi_vocoder(Context& ctx,
         ops::rms_norm(ctx, x, input_ln_w, 1e-5f, normed, n_frames, 512);
 
 
-        // Q/K/V Linear (无 bias)
+        // Q/K/V projections without bias
         Linear q_proj, k_proj, v_proj;
         q_proj.init(ctx, mimi_weights_.get(layer_prefix + "self_attn.q_proj.weight"), 512, 1024, false);
         k_proj.init(ctx, mimi_weights_.get(layer_prefix + "self_attn.k_proj.weight"), 512, 1024, false);

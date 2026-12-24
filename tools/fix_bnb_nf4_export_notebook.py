@@ -32,14 +32,14 @@ OLD_BLOCK = """    quant_state_dict[name] = quant_w.cpu()
         quant_state_dict[f"{name}.nested_absmax"] = qstate.state2.absmax.cpu()
         quant_state_dict[f"{name}.nested_quant_map"] = qstate.state2.code.cpu()"""
 
-NEW_BLOCK = """    # 保存完整 QuantState（含 packed 元数据: blocksize/shape/dtype/nested_offset 等），
-    # 以便下游引擎可以直接从 quant_state.bitsandbytes__nf4 恢复，而不需要猜测 offset。
+NEW_BLOCK = """    # Save the packed QuantState metadata, including block size, shape, dtype and nested offset.
+    # Downstream engines can then recover the offset from quant_state.bitsandbytes__nf4.
     quant_state_dict[name] = quant_w.cpu()
     packed_qs = qstate.as_dict(packed=True)
     for qs_key, qs_tensor in packed_qs.items():
         quant_state_dict[f"{name}.{qs_key}"] = qs_tensor.cpu()"""
 
-VERIFY_CELL = """# 校验: quant_state.bitsandbytes__nf4 必须包含完整元数据（非空）
+VERIFY_CELL = """# Verify that quant_state.bitsandbytes__nf4 contains nonempty metadata.
 from bitsandbytes.utils import unpack_tensor_to_dict
 
 with safe_open(export_dir / "model.safetensors", framework="pt", device="cpu") as f:

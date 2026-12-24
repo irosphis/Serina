@@ -54,8 +54,8 @@ void test_tokenization_helper() {
     EXPECT_TRUE(ok);
     if (!ok) return;
 
-    std::string text = "你好，世界。";
-    std::string ref_text = "这是一个错事。";
+    std::string text = "\u4f60\u597d\uff0c\u4e16\u754c\u3002";
+    std::string ref_text = "\u8fd9\u662f\u4e00\u4e2a\u9519\u4e8b\u3002";
 
     std::vector<int> tokens = engine.tokenize_tts_text(text);
     std::vector<int> ref_tokens = engine.tokenize_tts_text(ref_text);
@@ -91,14 +91,14 @@ void test_blocking_streaming_e2e_parity_and_rms() {
     // 1. Run Blocking ICL
     std::vector<float> blocking_samples;
     bool b_ok = engine.synthesizeSpeech(
-        "你好，世界。",
+        "\u4f60\u597d\uff0c\u4e16\u754c\u3002",
         "ref_test.wav",
         "", // speaker_name
         "", // instruct
         "chinese",
         gen_cfg,
         blocking_samples,
-        "这是一个错事。",
+        "\u8fd9\u662f\u4e00\u4e2a\u9519\u4e8b\u3002",
         VoiceCloneMode::Icl
     );
     EXPECT_TRUE(b_ok);
@@ -108,7 +108,7 @@ void test_blocking_streaming_e2e_parity_and_rms() {
     std::vector<float> streaming_samples;
     std::mutex stream_mtx;
     auto worker = engine.synthesizeSpeechStream(
-        "你好，世界。",
+        "\u4f60\u597d\uff0c\u4e16\u754c\u3002",
         "ref_test.wav",
         "", // speaker_name
         "", // instruct
@@ -121,7 +121,7 @@ void test_blocking_streaming_e2e_parity_and_rms() {
             }
         },
         4, // batch frames
-        "这是一个错事。",
+        "\u8fd9\u662f\u4e00\u4e2a\u9519\u4e8b\u3002",
         VoiceCloneMode::Icl
     );
     worker.join();

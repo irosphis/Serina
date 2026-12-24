@@ -48,7 +48,7 @@ def write_execution_trace(directory, pid=123, complete=True):
 
 
 def frames():
-    return [envelope({"role": "assistant"}), envelope({"content": "é中"}),
+    return [envelope({"role": "assistant"}), envelope({"content": "é\u4e2d"}),
             envelope({"reasoning_content": "🙂"}), envelope(reason="length"),
             envelope(usage={"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}, empty=True), b"[DONE]"]
 
@@ -86,7 +86,7 @@ class ParserTests(unittest.TestCase):
         for index, byte in enumerate(wire):
             parser.feed(bytes([byte]), index + 1)
         parser.finish()
-        self.assertEqual("".join(parser.content), "é中")
+        self.assertEqual("".join(parser.content), "é\u4e2d")
         self.assertEqual("".join(parser.reasoning), "🙂")
 
     def test_error_event_fails_instead_of_counting_a_completion(self):

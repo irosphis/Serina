@@ -12,7 +12,7 @@ def tailscale(*args):
     try:
         return subprocess.run(["tailscale", *args], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        sys.exit(f"无法运行 tailscale 命令，{exc}")
+        sys.exit(f"Could not run tailscale ({exc}).")
 
 
 def ipv4(node):
@@ -21,17 +21,17 @@ def ipv4(node):
 
 
 def check_api(host):
-    print(f"浏览器测试地址 http://{host}:8787/v1/models")
+    print(f"Open this URL in your browser http://{host}:8787/v1/models")
     conn = http.client.HTTPConnection(host, 8787, timeout=4)
     try:
         conn.request("GET", "/v1/models")
         reply = conn.getresponse()
         if reply.status == 401 and b"invalid_api_key" in reply.read(4096):
-            print("电脑端接口正常，浏览器直接访问也应显示 401 或 invalid_api_key。")
+            print("The API is reachable. A browser request without a key should return 401 or invalid_api_key.")
             return True
-        print(f"电脑端未带密钥时返回 HTTP {reply.status}，预期为 401。请检查监听服务与鉴权。")
+        print(f"Expected HTTP 401 without a key, received {reply.status}. Check the listener and authentication.")
     except (OSError, http.client.HTTPException) as exc:
-        print(f"电脑端接口无法访问，{exc}。请检查 systemctl --user status serina-api。")
+        print(f"Cannot reach the API ({exc}). Run systemctl --user status serina-api.")
     finally:
         conn.close()
     return False
@@ -50,55 +50,55 @@ def check_chatbox(host):
         if (reply.status == 204 and reply.getheader("Access-Control-Allow-Origin") == origin
                 and "POST" in reply.getheader("Access-Control-Allow-Methods", "")
                 and {"authorization", "content-type"} <= allowed):
-            print(f"Chatbox 网页版跨域预检通过，允许来源 {origin}")
+            print(f"Chatbox CORS preflight passed for {origin}")
         else:
-            print("网页版跨域预检未通过，请检查 serina-api 服务配置。")
+            print("CORS preflight failed. Check the serina-api configuration.")
     except (OSError, http.client.HTTPException) as exc:
-        print(f"Chatbox 网页版跨域预检失败，{exc}")
+        print(f"Chatbox CORS preflight failed ({exc}).")
     finally:
         conn.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="检查 Serina API 与 Tailscale 连接。")
-    parser.add_argument("peer", nargs="?", type=ipaddress.IPv4Address, help="设备的 Tailscale IPv4")
+    parser = argparse.ArgumentParser(description="Check the Serina API and Tailscale connectivity.")
+    parser.add_argument("peer", nargs="?", type=ipaddress.IPv4Address, help="Tailscale IPv4 address of the peer")
     args = parser.parse_args()
     loopback_ok = check_api("127.0.0.1")
     if not (Path(__file__).resolve().parents[1] / ".local/api/gsq-tailscale").is_file():
-        print("Tailscale 入口未启用，当前只在本机提供 API。")
+        print("Tailscale access is disabled. The API is available locally only.")
         if loopback_ok:
             check_chatbox("127.0.0.1")
         return loopback_ok
     status = tailscale("status", "--json")
     if status.returncode:
-        sys.exit("无法读取 Tailscale 状态，请检查 tailscale status。")
+        sys.exit("Cannot read Tailscale status. Run tailscale status.")
     state = json.loads(status.stdout)
     local = state.get("Self") or {}
     host = ipv4(local)
     if state.get("BackendState") != "Running" or not local.get("Online") or not host:
-        sys.exit("电脑未连接 Tailscale 或没有 Tailscale IPv4。")
+        sys.exit("This host is disconnected from Tailscale or has no Tailscale IPv4 address.")
     ok = check_api(host) and loopback_ok
     if ok:
         check_chatbox(host)
     peers = {ipv4(p): p for p in (state.get("Peer") or {}).values() if ipv4(p)}
     if not args.peer:
         for ip, node in peers.items():
-            print(ip, node.get("OS", ""), "在线" if node.get("Online") else "离线")
-        print("指定一台设备检查隧道，运行 bash serina.sh api-doctor 设备IP")
+            print(ip, node.get("OS", ""), "online" if node.get("Online") else "offline")
+        print("To check the tunnel, run bash serina.sh api-doctor PEER_IP.")
         return ok
     ip = str(args.peer)
     if ip not in peers:
-        sys.exit("电脑的 Tailscale 设备列表里没有这个 IP，请核对设备地址和所属网络。")
+        sys.exit("This IP is absent from the peer list. Check the device address and tailnet.")
     if not peers[ip].get("Online"):
-        sys.exit(f"{ip} 显示离线，请在该设备上打开 Tailscale 并连接。")
-    print(ip, "在线", flush=True)
-    for name, flags in (("基础探测", []), ("WireGuard 隧道探测", ["--tsmp"])):
+        sys.exit(f"Peer {ip} is offline. Connect it to Tailscale.")
+    print(ip, "online", flush=True)
+    for name, flags in (("Basic probe", []), ("WireGuard tunnel probe", ["--tsmp"])):
         result = tailscale("ping", "--c=2", "--timeout=3s", "--until-direct=false", *flags, ip)
         if "pong from " not in result.stdout:
-            sys.exit(f"{name}未收到回应，请检查 Tailscale 连接和控制服务器的版本兼容性。")
-        print(name, "收到回应", flush=True)
+            sys.exit(f"{name} timed out. Check the Tailscale connection and control server compatibility.")
+        print(name, "received a reply", flush=True)
     if ok:
-        print(f"隧道测试通过。可在该设备上直接打开 http://{host}:8787/v1/models 检查 HTTP 连接。")
+        print(f"Tunnel check passed. On the peer, open http://{host}:8787/v1/models to test HTTP connectivity.")
     return ok
 
 

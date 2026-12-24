@@ -95,7 +95,7 @@ public:
         path_ = fs::path(temp_path) /
             (L"AilaRuntimeIsolation-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
              std::to_wstring(stamp)) /
-            L"插件";
+            L"\u63d2\u4ef6";
         fs::create_directories(path_);
     }
 
@@ -391,7 +391,7 @@ void test_runtime_directory_override_reads_unicode() {
     constexpr const wchar_t* variable = L"AILA_RUNTIME_DLL_DIR";
     EnvironmentRestore restore(variable);
 
-    const std::wstring configured = L"C:\\runtime files\\插件\\.\\oneAPI";
+    const std::wstring configured = L"C:\\runtime files\\\u63d2\u4ef6\\.\\oneAPI";
     expect(SetEnvironmentVariableW(variable, configured.c_str()) != FALSE, name, "set failed");
     expect(
         aila::runtime::runtime_directory_override() ==
@@ -467,7 +467,7 @@ void test_isolated_environment_replaces_path() {
         {L"AILA_LOG_LEVEL", L"debug"},
         {L"Other", L"retained=value"},
     };
-    const fs::path runtime = L"C:\\Aila Runtime\\插件";
+    const fs::path runtime = L"C:\\Aila Runtime\\\u63d2\u4ef6";
     const fs::path system_root = L"D:\\Windows";
     const std::wstring expected_path =
         runtime.wstring() + L";" + (system_root / L"System32").wstring() + L";" +
@@ -686,7 +686,7 @@ void test_current_environment_and_system_root() {
     constexpr const char* name = "current environment and system root";
     constexpr const wchar_t* variable = L"AILA_RUNTIME_ISOLATION_TEST_VALUE";
     EnvironmentRestore restore(variable);
-    const std::wstring value = L"Unicode 插件 value";
+    const std::wstring value = L"Unicode \u63d2\u4ef6 value";
     expect(SetEnvironmentVariableW(variable, value.c_str()) != FALSE, name, "set failed");
 
     const aila::runtime::EnvironmentMap environment = aila::runtime::current_environment();
@@ -719,7 +719,7 @@ void test_worker_start_isolates_process_context_and_queues_events() {
         name,
         "could not install synthetic host PATH");
     expect(
-        SetEnvironmentVariableW(L"AILA_TEST_SENTINEL", L"retained-插件") != FALSE,
+        SetEnvironmentVariableW(L"AILA_TEST_SENTINEL", L"retained-\u63d2\u4ef6") != FALSE,
         name,
         "could not install inherited sentinel");
     expect(
@@ -792,7 +792,7 @@ void test_worker_start_isolates_process_context_and_queues_events() {
         name,
         "synthetic host toolchain PATH leaked into worker");
     expect(
-        inspection.sentinel == utf8(L"retained-插件"),
+        inspection.sentinel == utf8(L"retained-\u63d2\u4ef6"),
         name,
         "inherited sentinel was not retained");
     expect(

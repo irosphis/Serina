@@ -36,7 +36,7 @@ SINGLETON_PROMPT = "Explain in several sentences why leaves are green."
 ROWS = (
     ("Explain several practical ways to save water at home.", 32, 701),
     ("Describe in detail how a rainbow forms after rain.", 24, 809),
-    ("用几句话介绍阅读纸质书的好处。", 20, 907),
+    ("\u7528\u51e0\u53e5\u8bdd\u4ecb\u7ecd\u9605\u8bfb\u7eb8\u8d28\u4e66\u7684\u597d\u5904\u3002", 20, 907),
     ("Explain several useful properties of the number seven.", 16, 1009),
 )
 SCOPE = (

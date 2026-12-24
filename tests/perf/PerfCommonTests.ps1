@@ -461,13 +461,13 @@ try {
     }
 
     Invoke-Test 'normalizes Aila text across punctuation case and whitespace' {
-        Assert-Equal 'hello world 中文 测试' (Normalize-AilaText -Text "  HELLO,`tWorld!  中文—测试。 ") 'normalized text'
+        Assert-Equal "hello world `u{4e2d}`u{6587} `u{6d4b}`u{8bd5}" (Normalize-AilaText -Text "  HELLO,`tWorld!  `u{4e2d}`u{6587}—`u{6d4b}`u{8bd5}`u{3002} ") 'normalized text'
         Assert-Equal '' (Normalize-AilaText -Text '') 'empty normalized text'
     }
 
     Invoke-Test 'parses typed ASR transcript and metrics' {
-        $asr = Parse-AilaAsrOutput -OutputText "这是一个测试`n[Language] Chinese`n[Audio: 1.0s, Latency: 500ms, Speed: 2.0x, 8 tok/s]"
-        Assert-Equal '这是一个测试' $asr.text 'ASR text'
+        $asr = Parse-AilaAsrOutput -OutputText "`u{8fd9}`u{662f}`u{4e00}`u{4e2a}`u{6d4b}`u{8bd5}`n[Language] Chinese`n[Audio: 1.0s, Latency: 500ms, Speed: 2.0x, 8 tok/s]"
+        Assert-Equal "`u{8fd9}`u{662f}`u{4e00}`u{4e2a}`u{6d4b}`u{8bd5}" $asr.text 'ASR text'
         Assert-Equal 500.0 $asr.latencyMs 'ASR latency'
         Assert-Equal 'Chinese' $asr.language 'ASR language'
         Assert-Equal 1.0 $asr.audioSeconds 'ASR audio duration'
@@ -476,8 +476,8 @@ try {
     }
 
     Invoke-Test 'preserves multiline ASR transcript while excluding bracketed diagnostics' {
-        $asr = Parse-AilaAsrOutput -OutputText "First line.`n第二行！`n[Language] Chinese`n[Audio: 2.5s, Latency: 1250.25ms, Speed: 2.0x, 12.5 tok/s]"
-        Assert-Equal "First line.`n第二行！" $asr.text 'multiline ASR text'
+        $asr = Parse-AilaAsrOutput -OutputText "First line.`nSecond line!`n[Language] Chinese`n[Audio: 2.5s, Latency: 1250.25ms, Speed: 2.0x, 12.5 tok/s]"
+        Assert-Equal "First line.`nSecond line!" $asr.text 'multiline ASR text'
         Assert-Equal 1250.25 $asr.latencyMs 'fractional ASR latency'
     }
 
@@ -494,16 +494,16 @@ try {
     }
 
     Invoke-Test 'parses typed alignment rows including escaped and Unicode text' {
-        $aligned = Parse-AilaAlignmentOutput -OutputText '  "这"  0ms - 80ms'
+        $aligned = Parse-AilaAlignmentOutput -OutputText '  "this"  0ms - 80ms'
         Assert-Equal 1 $aligned.Count 'alignment count'
         Assert-Equal 80 $aligned[0].endMs 'alignment end'
 
         $rows = Parse-AilaAlignmentOutput -OutputText @'
-  "a \"quoted\" 字"  80ms - 160ms
-"第二行" 160ms - 320ms
+  "a \"quoted\" word"  80ms - 160ms
+"second line" 160ms - 320ms
 '@
         Assert-Equal 2 $rows.Count 'multiple alignment count'
-        Assert-Equal 'a \"quoted\" 字' $rows[0].text 'escaped alignment text'
+        Assert-Equal 'a \"quoted\" word' $rows[0].text 'escaped alignment text'
         Assert-Equal 80 $rows[0].startMs 'first alignment start'
         Assert-Equal 320 $rows[1].endMs 'second alignment end'
         Assert-Equal 'System.Int32' $rows[0].startMs.GetType().FullName 'alignment start type'

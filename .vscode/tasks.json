@@ -3,25 +3,25 @@
 	"tasks": [
 		{
 			"type": "cmake",
-			"label": "CMake: 生成",
+			"label": "CMake: Build",
 			"command": "build",
 			"targets": [
 				"all"
 			],
 			"group": "build",
 			"problemMatcher": [],
-			"detail": "CMake 模板 生成 任务"
+			"detail": "Build the current CMake target"
 		},
 		{
 			"type": "cmake",
-			"label": "CMake: 清理重新生成",
+			"label": "CMake: Clean Rebuild",
 			"command": "cleanRebuild",
 			"targets": [
 				"all"
 			],
 			"group": "build",
 			"problemMatcher": [],
-			"detail": "CMake 模板 清理重新生成 任务"
+			"detail": "Clean and rebuild the current CMake target"
 		}
 	]
 }

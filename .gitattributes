@@ -1,3 +1,6 @@
 # Unified diff context uses one space to represent an unchanged blank line.
 tools/server/*.patch whitespace=-blank-at-eol
 tools/aurex/*.patch whitespace=-blank-at-eol
+
+# This upstream header uses CRLF line endings.
+src/ops/Ops.hpp whitespace=cr-at-eol

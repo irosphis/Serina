@@ -1118,7 +1118,7 @@ def test_transcribe(api: AilaAPI, engine, model_path: str):
 def test_tts(api: AilaAPI, engine):
     print("\n[TTS Synthesis]")
     
-    # "你好，我是人工智能语音合成助手。端到端的音频生成测试现在开始。" (39 tokens including control tags)
+    # Mandarin synthesis fixture with 39 tokens including control tags.
     tokens = [
         151644, 77091, 198, 108386, 116248, 38374, 100344, 99933, 102409, 100067, 
         34262, 120192, 114674, 99120, 104279, 109263, 101150, 110032, 116248, 100788, 
@@ -1172,7 +1172,7 @@ def test_tts(api: AilaAPI, engine):
     test("aila_decode_mimi_vocoder sample count is correct (5 * 1920)", out_sample_count_mimi.value == 5 * 1920, f"count={out_sample_count_mimi.value}")
     
     # Test 3: aila_synthesize_text_to_wav
-    text_prompt = "你好，我是人工智能语音合成助手。端到端的音频生成测试现在开始。"
+    text_prompt = "\u4f60\u597d\uff0c\u6211\u662f\u4eba\u5de5\u667a\u80fd\u8bed\u97f3\u5408\u6210\u52a9\u624b\u3002\u7aef\u5230\u7aef\u7684\u97f3\u9891\u751f\u6210\u6d4b\u8bd5\u73b0\u5728\u5f00\u59cb\u3002"
     out_samples_text = POINTER(c_float)()
     out_sample_count_text = c_int(0)
     

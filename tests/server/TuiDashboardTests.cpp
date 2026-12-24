@@ -60,7 +60,7 @@ void CheckFrameExactGeometry(const TuiSnapshot& snap, const TuiViewState& state,
 void TestUtf8DisplayWidth() {
     assert(Utf8DisplayWidth("hello") == 5);
     assert(Utf8DisplayWidth("\x1b[38;2;52;211;153m● GEN\x1b[0m") == 5);
-    assert(Utf8DisplayWidth("中文ab") == 6);
+    assert(Utf8DisplayWidth("\u4e2d\u6587ab") == 6);
     assert(Utf8DisplayWidth("╭─╮│") == 4);
     assert(Utf8DisplayWidth("⣿⣶⣤") == 3);
     assert(FitDisplayWidth("abcdef", 4, true) == "abc~");

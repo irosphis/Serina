@@ -6,39 +6,39 @@
 #include <vector>
 
 // ============================================================
-// KV Cache: 管理所有层的 Key/Value 缓存
-// 布局: [num_kv_heads, max_seq_len, head_dim] per tensor
+// Key and value caches for all layers
+// Each tensor has shape [num_kv_heads, max_seq_len, head_dim].
 // ============================================================
 class KVCache {
 public:
     KVCache() = default;
 
-    // 初始化: 为所有层预分配 GPU 内存
+    // Preallocate GPU storage for all layers.
     void init(Context& ctx,
               const Qwen3Config& config,
               int max_seq_len,
               const char* kv_quant_env = nullptr);
 
-    // 显式指定是否量化 KV Cache（用于遵循已解析的 ExecutionPolicy）
+    // Use the KV quantization setting from the resolved ExecutionPolicy.
     void init_with_quantized(Context& ctx,
                              const Qwen3Config& config,
                              int max_seq_len,
                              bool quantized);
 
-    // 获取指定层的 K/V cache
+    // Access a layer's K/V tensors.
     Tensor& k_cache(int layer_idx) { return layers_[layer_idx].k; }
     Tensor& v_cache(int layer_idx) { return layers_[layer_idx].v; }
 
-    // 当前缓存长度
+    // Current cache length.
     int current_length() const { return current_len_; }
 
-    // 增加缓存长度 (在 append 后调用)
+    // Advance the length after appending tokens.
     void advance(int seq_len) { current_len_ += seq_len; }
 
-    // 重置 (新对话)
+    // Reset for a new conversation.
     void reset() { current_len_ = 0; }
 
-    // 截断缓存长度 (用于剥离多轮对话中特定的思维链)
+    // Truncate the cache when removing reasoning from prior turns.
     void truncate(int new_len) {
         if (new_len < current_len_) {
             current_len_ = new_len;

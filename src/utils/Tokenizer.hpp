@@ -12,26 +12,26 @@
 
 // ============================================================
 // BPE Tokenizer for Qwen3
-// 从 vocab.json + merges.txt 加载
+// Uses vocab.json and merges.txt.
 // ============================================================
 class Tokenizer {
 public:
     Tokenizer() = default;
 
-    // 从模型目录加载 vocab.json + merges.txt
+    // Load the vocabulary and merge rules from a model directory.
     bool load(const std::string& model_dir);
 
-    // 编码: 文本 -> token ID 列表
+    // Encode text as token IDs.
     std::vector<int> encode(const std::string& text) const;
 
-    // 解码: 单个 token ID -> 文本片段
+    // Decode a single token into a text fragment.
     std::string decode(int token_id) const;
 
-    // 解码: token ID 列表 -> 文本
+    // Decode a sequence of token IDs.
     std::string decode(const std::vector<int>& token_ids) const;
 
-    // 应用 ChatML 对话模板
-    // 用户消息末尾追加 "/no_think" 时，会尝试关闭思考模式注入。
+    // Apply the ChatML template.
+    // A trailing /no_think in a user message requests reasoning suppression.
     std::vector<int> apply_chat_template(
         const std::string& system_prompt,
         const std::string& user_message) const;
@@ -41,7 +41,7 @@ public:
         const std::string& system_prompt,
         const ChatHistory& history) const;
 
-    // 判断是否为结束 token
+    // Check for a stop token.
     bool is_eos(int token_id) const;
 
     // Lookup a special token ID by name (e.g. "</think>"). Returns -1 if not found.
@@ -75,21 +75,21 @@ private:
     // Gemma uses a SentencePiece-style space marker plus byte fallback.
     bool sentencepiece_bpe_ = false;
 
-    // 词表
+    // Vocabulary
     std::unordered_map<std::string, int> token_to_id_;
     std::vector<std::string> id_to_token_;
 
-    // BPE 合并规则: (token_a, token_b) -> merged_token, 按优先级排序
+    // BPE merge rules ordered by priority
     struct MergeRule {
         std::string a;
         std::string b;
         std::string merged;
     };
     std::vector<MergeRule> merges_;
-    // 快速查找合并优先级
+    // Merge priority lookup
     std::unordered_map<std::string, int> merge_rank_;  // "a b" -> rank
 
-    // 特殊 token ID
+    // Special token IDs
     int im_start_id_ = 151644;
     int im_end_id_ = 151645;
     int eos_id_ = 151645;
@@ -124,19 +124,19 @@ private:
                   });
     }
 
-    // BPE 编码核心: 将 byte 序列进行 BPE 合并
+    // Apply BPE merges to a byte sequence.
     std::vector<std::string> bpe_encode(const std::vector<std::string>& tokens) const;
 
-    // 将 UTF-8 文本拆分为初始 token (byte-level BPE 的初始化)
+    // Split UTF-8 text into initial byte-level BPE tokens.
     std::vector<std::string> pretokenize(const std::string& text) const;
     void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
 
-    // 将单个 word 拆分为字符级别 token
+    // Split a word into character tokens.
     std::vector<std::string> split_to_chars(const std::string& word) const;
 
     std::vector<std::string> pretokenize_sentencepiece(const std::string& text) const;
 
-    // Byte-to-unicode 映射 (GPT-2 / Qwen 风格)
+    // GPT-2 and Qwen byte-to-Unicode mapping
     static std::unordered_map<uint8_t, std::string> byte_to_unicode();
     static std::unordered_map<std::string, uint8_t> unicode_to_byte();
 };

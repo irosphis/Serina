@@ -143,7 +143,7 @@ public:
         const fs::path root = fs::temp_directory_path();
         for (unsigned counter = 0; counter != 1000; ++counter) {
             path_ = root /
-                (L"Aila Proxy 测试-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                (L"Aila Proxy \u6d4b\u8bd5-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                  std::to_wstring(counter));
             std::error_code error;
             if (fs::create_directory(path_, error)) {
@@ -781,13 +781,13 @@ void verify_asr_proxy(const Api& api, AilaEngine* engine) {
     };
     char* language = reinterpret_cast<char*>(static_cast<uintptr_t>(1));
     char* transcript = api.transcribe(
-        engine, u8R"(C:\音频\说话.wav)", &config, "", nullptr, 12.5f, 7,
+        engine, u8"C:\\\u97f3\u9891\\\u8bf4\u8bdd.wav", &config, "", nullptr, 12.5f, 7,
         callback, &capture, &language);
     expect(transcript != nullptr, "offline ASR returned NULL");
     expect(language != nullptr && transcript != language,
            "offline ASR transcript/language allocations were not independent");
     const std::string transcript_text(transcript);
-    expect(transcript_text.find(u8R"("wavPath":"C:\\音频\\说话.wav")") != std::string::npos,
+    expect(transcript_text.find(u8"\"wavPath\":\"C:\\\\\u97f3\u9891\\\\\u8bf4\u8bdd.wav\"") != std::string::npos,
            "offline ASR changed Unicode path");
     expect(transcript_text.find(R"("max_new_tokens":321)") != std::string::npos,
            "offline ASR dropped legacy config");
@@ -877,7 +877,7 @@ void verify_asr_proxy(const Api& api, AilaEngine* engine) {
     }
 
     AilaTranscribeStream* stream =
-        api.asr_stream_create(engine, &config, "expect-floats", u8"系统");
+        api.asr_stream_create(engine, &config, "expect-floats", u8"\u7cfb\u7edf");
     expect(stream != nullptr, "ASR stream create failed");
     expect(api.asr_stream_feed(stream, nullptr, 3) == AILA_ERR_INVALID_ARGUMENT,
            "ASR stream accepted NULL samples");
@@ -888,8 +888,8 @@ void verify_asr_proxy(const Api& api, AilaEngine* engine) {
     char* partial = nullptr;
     expect(api.asr_stream_get_text(stream, &stable, &partial) == AILA_OK,
            "ASR stream get_text failed");
-    expect(stable && partial && stable != partial && std::string(stable) == u8"稳定" &&
-               std::string(partial) == u8"临时",
+    expect(stable && partial && stable != partial && std::string(stable) == u8"\u7a33\u5b9a" &&
+               std::string(partial) == u8"\u4e34\u65f6",
            "ASR stream stable/partial outputs changed");
     api.free_string(stable);
     api.free_string(partial);
@@ -1174,7 +1174,7 @@ void verify_streaming_generation(const Api& api, AilaEngine* engine) {
     TokenStreamCapture tokens{std::this_thread::get_id()};
     tokens.reentrant_api = &api;
     tokens.reentrant_engine = engine;
-    expect(api.generate_stream(engine, u8"流式", nullptr, capture_token, &tokens) == 0,
+    expect(api.generate_stream(engine, u8"\u6d41\u5f0f", nullptr, capture_token, &tokens) == 0,
            "token stream failed");
     expect(!tokens.wrong_thread, "token callback did not run on caller thread");
     expect(tokens.reentrant_error_code == AILA_OK,
@@ -1186,7 +1186,7 @@ void verify_streaming_generation(const Api& api, AilaEngine* engine) {
                tokens.reentrant_align_count == 0 &&
                tokens.reentrant_align_error.find("streaming callback") != std::string::npos,
            "reentrant alignment did not preserve stream-busy semantics");
-    expect(tokens.tokens == std::vector<std::string>({"first", u8" 第二"}),
+    expect(tokens.tokens == std::vector<std::string>({"first", u8" \u7b2c\u4e8c"}),
            "token event order or bytes changed");
 
     TokenStreamCapture messages{std::this_thread::get_id()};
@@ -1240,7 +1240,7 @@ void verify_streaming_generation(const Api& api, AilaEngine* engine) {
     expect(structured.struct_size == sizeof(AilaChatStreamEvent) &&
                structured.type == AILA_CHAT_STREAM_TOOL_CALL_DELTA,
            "structured event ABI metadata changed");
-    expect(structured.text == std::optional<std::string>(u8"工具"),
+    expect(structured.text == std::optional<std::string>(u8"\u5de5\u5177"),
            "structured Unicode text changed");
     expect(!structured.tool_call_id.has_value(), "structured NULL became non-NULL");
     expect(structured.tool_name == std::optional<std::string>("search"),
@@ -1276,10 +1276,10 @@ void verify_streaming_generation(const Api& api, AilaEngine* engine) {
 void verify_synchronous_generation(const Api& api, AilaEngine* engine) {
     const std::string generated = take_string(
         api,
-        api.generate(engine, u8"Unicode 输入 🌍", nullptr),
+        api.generate(engine, u8"Unicode \u8f93\u5165 🌍", nullptr),
         "aila_generate");
     expect_contains(generated, R"("method":"generate")", "generate method missing");
-    expect_contains(generated, u8R"("input":"Unicode 输入 🌍")", "Unicode input changed");
+    expect_contains(generated, u8"\"input\":\"Unicode \u8f93\u5165 🌍\"", "Unicode input changed");
     expect_contains(generated, R"("config":null)", "NULL config semantics changed");
 
     AilaGenConfig config{};
@@ -1391,7 +1391,7 @@ void verify_audio_proxy(const Api& api, AilaEngine* engine) {
 
     samples = reinterpret_cast<float*>(static_cast<uintptr_t>(1));
     count = -1;
-    expect(api.synthesize_text(engine, u8"你好", speaker, 2, nullptr, &samples, &count) == AILA_OK &&
+    expect(api.synthesize_text(engine, u8"\u4f60\u597d", speaker, 2, nullptr, &samples, &count) == AILA_OK &&
                count == 3 && samples != nullptr,
            "synthesize_text_to_wav failed");
     api.free_samples(samples);
@@ -1405,13 +1405,13 @@ void verify_audio_proxy(const Api& api, AilaEngine* engine) {
 
     samples = nullptr;
     count = 0;
-    expect(api.extract_embedding(engine, u8R"(C:\声音\参考.wav)", &samples, &count) == AILA_OK &&
+    expect(api.extract_embedding(engine, u8"C:\\\u58f0\u97f3\\\u53c2\u8003.wav", &samples, &count) == AILA_OK &&
                count == 3,
            "speaker embedding extraction failed");
     api.free_samples(samples);
 
-    expect(api.synthesize_file(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr,
-                               u8R"(C:\输出\结果.wav)") == AILA_OK,
+    expect(api.synthesize_file(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr,
+                               u8"C:\\\u8f93\u51fa\\\u7ed3\u679c.wav") == AILA_OK,
            "worker-side WAV synthesis failed");
     expect(api.synthesize_file(engine, "empty output path", nullptr, nullptr, nullptr, nullptr,
                                nullptr, "") == AILA_OK,
@@ -1428,22 +1428,22 @@ void verify_audio_proxy(const Api& api, AilaEngine* engine) {
 
     AilaTTSOptions invalid_opts = def_opts;
     invalid_opts.struct_size = 1;
-    expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &invalid_opts, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
+    expect(api.synthesize_file_ex(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr, &invalid_opts, u8"C:\\\u8f93\u51fa\\\u7ed3\u679c.wav") == AILA_ERR_INVALID_ARGUMENT,
            "synthesize_file_ex accepted invalid struct_size");
-    expect(api.synthesize_stream_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &invalid_opts, [](const float*, int, void*) {}, nullptr) == nullptr,
+    expect(api.synthesize_stream_ex(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr, &invalid_opts, [](const float*, int, void*) {}, nullptr) == nullptr,
            "synthesize_stream_ex accepted invalid struct_size");
 
     // Test non-zero reserved fields rejection
     AilaTTSOptions bad_reserved = def_opts;
     bad_reserved.reserved[0] = 1;
-    expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
+    expect(api.synthesize_file_ex(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, u8"C:\\\u8f93\u51fa\\\u7ed3\u679c.wav") == AILA_ERR_INVALID_ARGUMENT,
            "synthesize_file_ex accepted non-zero reserved[0]");
-    expect(api.synthesize_stream_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, [](const float*, int, void*) {}, nullptr) == nullptr,
+    expect(api.synthesize_stream_ex(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, [](const float*, int, void*) {}, nullptr) == nullptr,
            "synthesize_stream_ex accepted non-zero reserved[0]");
 
     bad_reserved = def_opts;
     bad_reserved.reserved[5] = 42;
-    expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
+    expect(api.synthesize_file_ex(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, u8"C:\\\u8f93\u51fa\\\u7ed3\u679c.wav") == AILA_ERR_INVALID_ARGUMENT,
            "synthesize_file_ex accepted non-zero reserved[5]");
 
     // Test truncated prefix safety with guard pages
@@ -1462,8 +1462,8 @@ void verify_audio_proxy(const Api& api, AilaEngine* engine) {
         constexpr uint32_t small_prefix = sizeof(uint32_t);
         unsigned char* prefix4 = pages + page_size - small_prefix;
         std::memcpy(prefix4, &small_prefix, sizeof(small_prefix));
-        expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr,
-                                      reinterpret_cast<const AilaTTSOptions*>(prefix4), u8R"(C:\输出\结果.wav)") == AILA_OK,
+        expect(api.synthesize_file_ex(engine, u8"\u6587\u5b57", nullptr, "", nullptr, "chinese", nullptr,
+                                      reinterpret_cast<const AilaTTSOptions*>(prefix4), u8"C:\\\u8f93\u51fa\\\u7ed3\u679c.wav") == AILA_OK,
                "synthesize_file_ex failed or crashed with 4-byte prefix");
 
         VirtualFree(pages, 0, MEM_RELEASE);
@@ -1483,10 +1483,10 @@ void verify_alignment_proxy(const Api& api, AilaEngine* engine) {
     const float original[]{0.25f, -0.5f, 1.0f};
     AilaAlignedWord* words = reinterpret_cast<AilaAlignedWord*>(static_cast<uintptr_t>(1));
     int count = -1;
-    expect(api.align(engine, audio, 3, 0, u8"Unicode 原文", "", &words, &count) == AILA_OK,
+    expect(api.align(engine, audio, 3, 0, u8"Unicode \u539f\u6587", "", &words, &count) == AILA_OK,
            "aila_align failed");
-    expect(count == 3 && words && std::string(words[0].text) == u8"相同" &&
-               std::string(words[1].text) == u8"相同" && std::string(words[2].text).empty() &&
+    expect(count == 3 && words && std::string(words[0].text) == u8"\u76f8\u540c" &&
+               std::string(words[1].text) == u8"\u76f8\u540c" && std::string(words[2].text).empty() &&
                words[0].start_ms == -7 && words[0].end_ms == 11 &&
                words[1].start_ms == 12 && words[1].end_ms == 24,
            "aligned words/timestamps changed");
@@ -1497,7 +1497,7 @@ void verify_alignment_proxy(const Api& api, AilaEngine* engine) {
     api.free_aligned_words(words, count);
     api.free_aligned_words(nullptr, 7);
 
-    const char* input_words[]{u8"猫", nullptr, u8"dog🐕"};
+    const char* input_words[]{u8"\u732b", nullptr, u8"dog🐕"};
     words = nullptr;
     count = 0;
     expect(api.align_words(engine, audio, 3, -1, input_words, 3, &words, &count) == AILA_OK &&
@@ -1573,7 +1573,7 @@ void verify_tts_stream_outlives_engine(const Api& api) {
     AudioCapture capture;
     const std::thread::id caller = std::this_thread::get_id();
     AilaTTSStream* stream = api.synthesize_stream(
-        engine.get(), u8"流式语音", nullptr, "", nullptr, "chinese", nullptr,
+        engine.get(), u8"\u6d41\u5f0f\u8bed\u97f3", nullptr, "", nullptr, "chinese", nullptr,
         capture_audio, &capture);
     expect(stream != nullptr, "TTS stream creation failed");
     api.destroy(engine.release());
@@ -1967,7 +1967,7 @@ void test_proxy_abi_and_lifecycle() {
     api.set_log_level(0);
     api.set_log_level(3);
 
-    constexpr std::string_view model = u8R"(C:\models\模型 "quoted")";
+    constexpr std::string_view model = u8"C:\\models\\\u6a21\u578b \"quoted\"";
     const auto workers_before_create = child_worker_processes();
     EngineHandle relative(api);
     expect(child_worker_processes() == workers_before_create,

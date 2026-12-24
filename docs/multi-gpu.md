@@ -2,7 +2,7 @@
 
 Aila provides three zero-P2P multi-GPU deployment modes in `AilaServer`, built on isolated Worker processes and the Level Zero / SYCL runtime for dual **Intel Arc A770 16 GB (DG2)** hosts.
 
-> **Acknowledgements**: Special thanks to **`大地女神`** for providing the dual Intel Arc A770 16 GB machine used to develop and stress-test PP, DP, PD, and complex-topology guards.
+> **Acknowledgements**: Special thanks to **`Dadi Nüshen`** for providing the dual Intel Arc A770 16 GB machine used to develop and stress-test PP, DP, PD, and complex-topology guards.
 
 ## Mode Comparison & Selection Matrix
 

@@ -274,7 +274,7 @@ ReferenceSet References(const std::string& directory, Backend backend, const Fix
     Expect(tokenizer.load(directory), "Could not load tokenizer");
     const std::array<std::string, 4> prompts{
         "List the first few prime numbers and explain why they are prime. /no_think",
-        "用中文简短说明共享模型权重与独立会话缓存的关系。 /no_think",
+        "Briefly explain how sessions share model weights while keeping separate caches. /no_think",
         "A train leaves at noon and travels 60 kilometres in an hour. Explain its speed, then give a short example. /no_think",
         "Write a small C++ function that sums a vector of integers. Explain the time complexity and one possible overflow issue. /no_think"};
     ReferenceSet reference;

@@ -488,7 +488,7 @@ int run(const Handles& handles) {
                 command.header.payload_json.find("__aila_asr_all_empty__") != std::string::npos;
             aila::ipc::Frame first_asr_event = all_empty
                 ? stream_event(command, R"({"event":"token","byteCount":0})", {})
-                : stream_event(command, R"({"event":"token","byteCount":6})", u8"识别");
+                : stream_event(command, R"({"event":"token","byteCount":6})", u8"\u8bc6\u522b");
             if (command.header.payload_json.find("__aila_asr_bad_event_protocol__") !=
                 std::string::npos) {
                 ++first_asr_event.header.protocol;
@@ -506,7 +506,7 @@ int run(const Handles& handles) {
                     std::to_string(terminal_count) + "}"));
             const std::string transcript =
                 all_empty || command.header.payload_json.find("__aila_asr_empty__") != std::string::npos
-                    ? std::string{} : std::string(u8"完整转录|") + command.header.payload_json;
+                    ? std::string{} : std::string(u8"\u5b8c\u6574\u8f6c\u5f55|") + command.header.payload_json;
             const std::string language =
                 all_empty || command.header.payload_json.find("__aila_asr_empty_language__") != std::string::npos
                     ? std::string{} : "Chinese";
@@ -600,8 +600,8 @@ int run(const Handles& handles) {
                 continue;
             }
             const bool empty_text = asr_streams[static_cast<size_t>(id - 1)].empty_text;
-            const std::string stable = empty_text ? std::string{} : std::string(u8"稳定");
-            const std::string partial = empty_text ? std::string{} : std::string(u8"临时");
+            const std::string stable = empty_text ? std::string{} : std::string(u8"\u7a33\u5b9a");
+            const std::string partial = empty_text ? std::string{} : std::string(u8"\u4e34\u65f6");
             response.attachment.clear();
             for (unsigned char byte : stable) response.attachment.push_back(static_cast<std::byte>(byte));
             for (unsigned char byte : partial) response.attachment.push_back(static_cast<std::byte>(byte));
@@ -694,7 +694,7 @@ int run(const Handles& handles) {
             if (command.header.method == "generate.chat_json_stream_ex") {
                 aila::ipc::Frame structured = stream_event(
                     command,
-                    u8R"({"event":"structured","structSize":64,"type":2,"text":"工具","toolCallId":null,"toolName":"search","argumentsDelta":"","finishReason":null,"warningsJson":"[]","toolCallsJson":null})");
+                    u8"{\"event\":\"structured\",\"structSize\":64,\"type\":2,\"text\":\"\u5de5\u5177\",\"toolCallId\":null,\"toolName\":\"search\",\"argumentsDelta\":\"\",\"finishReason\":null,\"warningsJson\":\"[]\",\"toolCallsJson\":null}");
                 if (command.header.payload_json.find("__aila_stream_bad_type__") != std::string::npos) {
                     structured.header.payload_json =
                         R"({"event":"structured","structSize":64,"type":99,"text":null,"toolCallId":null,"toolName":null,"argumentsDelta":null,"finishReason":null,"warningsJson":null,"toolCallsJson":null})";
@@ -760,7 +760,7 @@ int run(const Handles& handles) {
             }
             if (!cancelled && command.header.method != "generate.chat_json_stream_ex") {
                 send_stream_event(
-                    stream_event(command, R"({"event":"token","byteCount":7})", u8" 第二"));
+                    stream_event(command, R"({"event":"token","byteCount":7})", u8" \u7b2c\u4e8c"));
             }
             const uint64_t terminal_count = static_cast<uint64_t>(event_count + 1);
             send_stream_event(stream_event(
@@ -889,7 +889,7 @@ int run(const Handles& handles) {
                 continue;
             }
             if (command.header.method == "align.words") {
-                const std::string expected_words = std::string(u8"猫") + std::string() + u8"dog🐕";
+                const std::string expected_words = std::string(u8"\u732b") + std::string() + u8"dog🐕";
                 if (command.header.payload_json.find("\"wordCount\":3") == std::string::npos ||
                     command.header.payload_json.find("\"wordByteLengths\":[3,0,7]") == std::string::npos ||
                     command.attachment.size() != 3 * sizeof(float) + expected_words.size() ||
@@ -906,7 +906,7 @@ int run(const Handles& handles) {
                 response.header.payload_json =
                     R"({"wordCount":0,"textByteCount":0,"words":[]})";
             } else {
-                const std::string texts = std::string(u8"相同") + u8"相同";
+                const std::string texts = std::string(u8"\u76f8\u540c") + u8"\u76f8\u540c";
                 response.attachment.resize(texts.size());
                 std::memcpy(response.attachment.data(), texts.data(), texts.size());
                 response.header.payload_json =

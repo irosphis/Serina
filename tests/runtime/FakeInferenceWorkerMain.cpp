@@ -277,7 +277,7 @@ public:
         std::this_thread::sleep_for(3ms);
         if (ids.size() > 1 && FixtureLogsEnabled()) {
             AILA_LOG_DEBUG("[FakeLog] debug");
-            AILA_LOG_INFO(u8"[FakeLog] 信息 α");
+            AILA_LOG_INFO(u8"[FakeLog] \u4fe1\u606f α");
             AILA_LOG_WARN("[FakeLog] warning");
             AILA_LOG_ERROR("[FakeLog] error");
         }
@@ -332,8 +332,8 @@ private:
         toolCursor = 0;
         std::string text;
         switch (selector) {
-        case 2010: text = u8R"(<tool_call>{"name":"weather","arguments":{"city":"北京"}}</tool_call>)"; break;
-        case 2011: text = u8"<tool_call>\n<function=weather>\n<parameter=city>北京</parameter>\n</function>\n</tool_call>"; break;
+        case 2010: text = u8"<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"\u5317\u4eac\"}}</tool_call>"; break;
+        case 2011: text = u8"<tool_call>\n<function=weather>\n<parameter=city>\u5317\u4eac</parameter>\n</function>\n</tool_call>"; break;
         case 2012: text = "<tool_call>{\"name\":\"weather\",\"arguments\":{}}</tool_call>\n<tool_call>{\"name\":\"calc\",\"arguments\":{\"x\":3}}</tool_call>"; break;
         case 2013: text = "<tool_call>{\"name\":\"weather\",\"arguments\":[]}</tool_call>"; break;
         case 2014: text = "Tool result processed."; break;

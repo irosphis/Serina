@@ -136,7 +136,7 @@ function Test-Case {
 try {
     $valid = New-Trace
     Test-Case 'equal tokens with different display text and paths containing spaces' {
-        $result = Invoke-Comparison $valid ($valid.Replace("text='hello'", "text='你好'")) -Subprocess
+        $result = Invoke-Comparison $valid ($valid.Replace("text='hello'", "text='goodbye'")) -Subprocess
         Assert-True ($result.exitCode -eq 0 -and $result.json.equal -and $result.json.integrityPassed) 'Valid equal trace failed.'
         Assert-True ($result.json.baseline.sha256 -match '^[0-9A-F]{64}$' -and
                      $result.json.baseline.sha256 -cne $result.json.candidate.sha256) 'Log content SHA256 was not recorded.'

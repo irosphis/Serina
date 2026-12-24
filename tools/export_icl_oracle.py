@@ -29,8 +29,8 @@ def get_ref_text_pairs(repo_root):
         {
             "audio_file": "ref_test.wav",
             "audio_path": os.path.join(repo_root, "ref_test.wav"),
-            "ref_text": "这是一个错事。",
-            "target_text": "你好，世界。",
+            "ref_text": "\u8fd9\u662f\u4e00\u4e2a\u9519\u4e8b\u3002",
+            "target_text": "\u4f60\u597d\uff0c\u4e16\u754c\u3002",
             "language": "Chinese",
         },
         {
